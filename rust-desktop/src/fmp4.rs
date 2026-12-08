@@ -135,7 +135,12 @@ impl Fmp4Index {
         } else {
             0.0
         };
-        let duration = video_duration.max(audio_duration).max(mvhd_secs);
+        let media_duration = video_duration.max(audio_duration);
+        let duration = if media_duration > 0.0 {
+            media_duration
+        } else {
+            mvhd_secs
+        };
 
         let seg_starts: Vec<f64> = plans
             .iter()

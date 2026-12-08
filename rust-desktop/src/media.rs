@@ -2,6 +2,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::body::Body;
@@ -16,6 +17,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 const LOCAL_STREAM_CHUNK: usize = 64 * 1024;
+const REMOTE_STREAM_MAX_RETRIES: usize = 2;
+const REMOTE_RETRY_BACKOFF: Duration = Duration::from_millis(150);
 
 pub(crate) struct CachedFile {
     path: PathBuf,
@@ -77,25 +80,43 @@ impl MediaSource {
         let expected = usize::try_from(end - start + 1).context("字节范围过大")?;
         match self {
             Self::Remote(media) => {
-                let mut response = cancel
-                    .run_until_cancelled(media.read_range(ByteRange { start, end }))
-                    .await
-                    .context("播放会话已关闭")??;
-                let mut raw = Vec::with_capacity(expected);
-                while raw.len() < expected {
-                    let chunk = tokio::select! {
-                        _ = cancel.cancelled() => bail!("播放会话已关闭"),
-                        chunk = response.chunk() => chunk?,
-                    };
-                    match chunk {
-                        Some(bytes) => {
-                            let need = expected - raw.len();
-                            raw.extend_from_slice(&bytes[..bytes.len().min(need)]);
+                let mut last_error = None;
+                for attempt in 0..=REMOTE_STREAM_MAX_RETRIES {
+                    if attempt > 0 {
+                        tokio::select! {
+                            _ = cancel.cancelled() => bail!("播放会话已关闭"),
+                            _ = tokio::time::sleep(REMOTE_RETRY_BACKOFF) => {}
                         }
-                        None => bail!("视频流读取提前结束"),
+                    }
+                    let attempt_result: Result<Vec<u8>> = async {
+                        let mut response = cancel
+                            .run_until_cancelled(media.read_range(ByteRange { start, end }))
+                            .await
+                            .context("播放会话已关闭")??;
+                        let mut raw = Vec::with_capacity(expected);
+                        while raw.len() < expected {
+                            let chunk = tokio::select! {
+                                _ = cancel.cancelled() => bail!("播放会话已关闭"),
+                                chunk = response.chunk() => chunk?,
+                            };
+                            match chunk {
+                                Some(bytes) => {
+                                    let need = expected - raw.len();
+                                    raw.extend_from_slice(&bytes[..bytes.len().min(need)]);
+                                }
+                                None => bail!("视频流读取提前结束"),
+                            }
+                        }
+                        media.decode_chunk(start, &raw)
+                    }
+                    .await;
+                    match attempt_result {
+                        Ok(decoded) => return Ok(decoded),
+                        Err(err) if cancel.is_cancelled() => return Err(err),
+                        Err(err) => last_error = Some(err),
                     }
                 }
-                media.decode_chunk(start, &raw)
+                Err(last_error.unwrap_or_else(|| anyhow::anyhow!("视频流读取失败")))
             }
             Self::Cached(cached) => {
                 if cancel.is_cancelled() {
@@ -120,12 +141,38 @@ impl MediaSource {
     }
 }
 
+async fn open_remote_range_with_retry(
+    remote: &RemoteMp4,
+    range: ByteRange,
+    cancellation: &CancellationToken,
+) -> Result<reqwest::Response> {
+    let mut last_error = None;
+    for attempt in 0..=REMOTE_STREAM_MAX_RETRIES {
+        if attempt > 0 {
+            tokio::select! {
+                _ = cancellation.cancelled() => bail!("播放会话已关闭"),
+                _ = tokio::time::sleep(REMOTE_RETRY_BACKOFF) => {}
+            }
+        }
+        match cancellation
+            .run_until_cancelled(remote.read_range(range))
+            .await
+        {
+            None => bail!("播放会话已关闭"),
+            Some(Ok(response)) => return Ok(response),
+            Some(Err(err)) if cancellation.is_cancelled() => return Err(err),
+            Some(Err(err)) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("获取视频失败，请重试")))
+}
+
 pub(crate) async fn serve(
     media: &MediaSource,
     method: Method,
     headers: HeaderMap,
     cancellation: CancellationToken,
-    permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> Result<Response> {
     let total = media.size();
     let range_header = headers.get(header::RANGE);
@@ -170,21 +217,21 @@ pub(crate) async fn serve(
 
     match media {
         MediaSource::Remote(remote) => {
-            let mut response = cancellation
-                .run_until_cancelled(remote.read_range(range))
-                .await
-                .context("播放会话已关闭")??;
+            let mut response = open_remote_range_with_retry(remote, range, &cancellation).await?;
             let remote = remote.clone();
             let body = Body::from_stream(async_stream::stream! {
                 let _permit = permit;
                 let mut remaining = range.length();
+                let mut consecutive_retries = 0usize;
                 while remaining > 0 {
                     let result = tokio::select! {
                         _ = cancellation.cancelled() => break,
                         result = response.chunk() => result
                     };
                     match result {
+                        Ok(Some(chunk)) if chunk.is_empty() => continue,
                         Ok(Some(chunk)) if chunk.len() as u64 <= remaining => {
+                            consecutive_retries = 0;
                             let start = range.end + 1 - remaining;
                             match remote.decode_chunk(start, &chunk) {
                                 Ok(bytes) => {
@@ -195,8 +242,34 @@ pub(crate) async fn serve(
                             }
                         }
                         _ => {
-                            yield Err(io::Error::other("视频流读取中断"));
-                            break;
+                            if cancellation.is_cancelled()
+                                || consecutive_retries >= REMOTE_STREAM_MAX_RETRIES
+                            {
+                                yield Err(io::Error::other("视频流读取中断"));
+                                break;
+                            }
+                            consecutive_retries += 1;
+                            tokio::select! {
+                                _ = cancellation.cancelled() => break,
+                                _ = tokio::time::sleep(REMOTE_RETRY_BACKOFF) => {}
+                            }
+                            let resume_start = range.end + 1 - remaining;
+                            let resume = ByteRange {
+                                start: resume_start,
+                                end: range.end,
+                            };
+                            match cancellation
+                                .run_until_cancelled(remote.read_range(resume))
+                                .await
+                            {
+                                Some(Ok(next_response)) => {
+                                    response = next_response;
+                                }
+                                _ => {
+                                    yield Err(io::Error::other("视频流读取中断"));
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -292,7 +365,7 @@ mod tests {
             Method::GET,
             headers,
             CancellationToken::new(),
-            readers.clone().acquire_owned().await.unwrap(),
+            Some(readers.clone().acquire_owned().await.unwrap()),
         )
         .await
         .unwrap();
@@ -309,7 +382,7 @@ mod tests {
             Method::HEAD,
             HeaderMap::new(),
             CancellationToken::new(),
-            readers.acquire_owned().await.unwrap(),
+            Some(readers.acquire_owned().await.unwrap()),
         )
         .await
         .unwrap();
@@ -341,7 +414,7 @@ mod tests {
             Method::GET,
             headers,
             CancellationToken::new(),
-            readers.clone().acquire_owned().await.unwrap(),
+            Some(readers.clone().acquire_owned().await.unwrap()),
         )
         .await
         .unwrap();
@@ -526,6 +599,71 @@ mod tests {
                 .await
                 .is_err()
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn resumes_remote_stream_transparently_after_mid_stream_truncation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut fixture = vec![0u8; 256];
+        fixture[4..8].copy_from_slice(b"ftyp");
+        for (i, byte) in fixture[8..].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let expected = fixture.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let router = axum::Router::new().route(
+            "/clip",
+            axum::routing::get(move |headers: HeaderMap| {
+                let fixture = fixture.clone();
+                let seen = seen.clone();
+                async move {
+                    let part = ByteRange::from_header(
+                        headers[header::RANGE].to_str().unwrap(),
+                        fixture.len() as u64,
+                    )
+                    .unwrap();
+                    let call_no = seen.fetch_add(1, Ordering::SeqCst);
+                    let mut slice = fixture[part.start as usize..=part.end as usize].to_vec();
+                    // Call 0 is RemoteMp4::open probe (bytes=0-31).
+                    // Call 1 simulates CDN dropping the connection halfway through the range.
+                    if call_no == 1 && slice.len() > 64 {
+                        slice.truncate(64);
+                    }
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, "video/mp4")
+                        .header(
+                            header::CONTENT_RANGE,
+                            part.content_range(fixture.len() as u64),
+                        )
+                        .body(Body::from(slice))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}/clip", listener.local_addr().unwrap())).unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let media = MediaSource::Remote(Arc::new(
+            RemoteMp4::open(Client::new(), url, None).await.unwrap(),
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=0-255".parse().unwrap());
+        let response = serve(&media, Method::GET, headers, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let body = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], &expected[..]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         task.abort();
     }
 }

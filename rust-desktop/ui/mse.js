@@ -35,11 +35,25 @@ export function findSegmentIndex(segments, time) {
 }
 
 function isRangeCovered(buffered, start, end) {
+  if (!buffered || buffered.length === 0) return false;
   const probe = start + (end - start) * 0.5;
   for (let i = 0; i < buffered.length; i++) {
     if (buffered.start(i) <= probe + 0.05 && buffered.end(i) >= probe - 0.05) {
       return true;
     }
+  }
+  return false;
+}
+
+export function isSegmentBuffered(buffered, seg, isLast = false, tailAppended = false) {
+  if (!seg) return true;
+  if (isRangeCovered(buffered, seg.start, seg.end)) return true;
+  if (isLast && tailAppended && buffered && buffered.length > 0) {
+    // WebKit computes SourceBuffer.buffered as the intersection of video and audio tracks.
+    // If one track finishes slightly earlier than the other, buffered.end stops before the
+    // nominal segment midpoint; treat the tail as buffered once appended unless evicted.
+    const lastEnd = buffered.end(buffered.length - 1);
+    if (lastEnd >= Math.max(0, seg.start - 5)) return true;
   }
   return false;
 }
@@ -70,10 +84,36 @@ function waitUpdateEnd(sourceBuffer, signal) {
   });
 }
 
-async function fetchBytes(url, signal) {
-  const response = await fetch(url, { signal, cache: "no-store" });
-  if (!response.ok) throw new Error(`媒体分片读取失败 (${response.status})`);
-  return response.arrayBuffer();
+async function fetchBytes(url, signal, retries = 2) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, 180 * attempt);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    try {
+      const response = await fetch(url, { signal, cache: "no-store" });
+      if (response.ok) return await response.arrayBuffer();
+      lastError = new Error(`媒体分片读取失败 (${response.status})`);
+      if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+        throw lastError;
+      }
+    } catch (error) {
+      if (signal.aborted || error?.name === "AbortError") throw error;
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("媒体分片读取失败");
 }
 
 export function attachHighSpeedMse(video, token, options = {}) {
@@ -85,12 +125,17 @@ export function attachHighSpeedMse(video, token, options = {}) {
   let activeFetchIndex = -1;
   let destroyed = false;
   let failed = false;
+  let errorHandler = options.onError || null;
+
+  const setErrorHandler = handler => {
+    errorHandler = typeof handler === "function" ? handler : null;
+  };
 
   const fail = error => {
     if (destroyed || failed || signal.aborted) return;
     failed = true;
     destroy();
-    options.onError?.(error);
+    errorHandler?.(error);
   };
 
   const destroy = () => {
@@ -152,6 +197,7 @@ export function attachHighSpeedMse(video, token, options = {}) {
 
       const segments = manifest.segments;
       const appended = new Set();
+      let tailAppended = false;
       let initialized = false;
       let pumping = false;
       let dirty = false;
@@ -160,10 +206,18 @@ export function attachHighSpeedMse(video, token, options = {}) {
         const seg = segments[index];
         if (!seg) return true;
         if (!appended.has(index)) return false;
-        return isRangeCovered(sourceBuffer.buffered, seg.start, seg.end);
+        return isSegmentBuffered(
+          sourceBuffer.buffered,
+          seg,
+          index === segments.length - 1,
+          tailAppended,
+        );
       };
 
       const appendWithEviction = async bytes => {
+        if (mediaSource.readyState === "closed") {
+          throw new Error("MediaSource 已关闭");
+        }
         await waitUpdateEnd(sourceBuffer, signal);
         try {
           sourceBuffer.appendBuffer(bytes);
@@ -171,14 +225,18 @@ export function attachHighSpeedMse(video, token, options = {}) {
         } catch (error) {
           if (error?.name !== "QuotaExceededError") throw error;
           const now = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-          if (now > 30 && sourceBuffer.buffered.length > 0) {
+          if (now > 12 && sourceBuffer.buffered.length > 0) {
             const removeStart = sourceBuffer.buffered.start(0);
-            const removeEnd = Math.max(removeStart, now - 25);
+            const keepBehind = now > 30 ? 25 : 8;
+            const removeEnd = Math.max(removeStart, now - keepBehind);
             if (removeEnd > removeStart + 1) {
               sourceBuffer.remove(removeStart, removeEnd);
               await waitUpdateEnd(sourceBuffer, signal);
               for (const idx of [...appended]) {
-                if (segments[idx] && segments[idx].end <= removeEnd) appended.delete(idx);
+                if (segments[idx] && segments[idx].end <= removeEnd) {
+                  appended.delete(idx);
+                  if (idx === segments.length - 1) tailAppended = false;
+                }
               }
             }
           }
@@ -253,6 +311,7 @@ export function attachHighSpeedMse(video, token, options = {}) {
             await appendWithEviction(bytes);
             if (destroyed || signal.aborted) return;
             appended.add(index);
+            if (index === segments.length - 1) tailAppended = true;
             const buffered = sourceBuffer.buffered;
             if (!initialized) {
               initialized = true;
@@ -299,5 +358,5 @@ export function attachHighSpeedMse(video, token, options = {}) {
     }
   })();
 
-  return { destroy };
+  return { destroy, setErrorHandler };
 }

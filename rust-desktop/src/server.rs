@@ -250,8 +250,8 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
         sessions: Arc::new(Mutex::new(VecDeque::new())),
         detail_cache: Arc::new(Mutex::new(HashMap::new())),
         prefetch: PrefetchManager::new(data_dir),
-        readers: Arc::new(Semaphore::new(6)),
-        prepares: Arc::new(Semaphore::new(4)),
+        readers: Arc::new(Semaphore::new(24)),
+        prepares: Arc::new(Semaphore::new(8)),
         update_download: Arc::new(Semaphore::new(1)),
     };
     let prefetch = app.prefetch.clone();
@@ -1331,12 +1331,18 @@ async fn play(
         return Err(ApiError::gone());
     }
     sessions.retain(|row| row.last_used.elapsed().as_secs() < 3600);
-    if sessions.len() == MAX_SESSIONS {
-        sessions.pop_front();
+    if sessions.len() == MAX_SESSIONS
+        && let Some((index, _)) = sessions
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, row)| row.last_used)
+    {
+        sessions.remove(index);
     }
     let cached = media.is_cached();
     let recoverable = compatible_source.is_some()
-        || (registered_source && !source_is_avc)
+        || registered_source
+        || matches!(scope, PlaybackScope::Preview)
         || media.can_recover(&source);
     let upcoming: Vec<PrefetchKey> = detail
         .episodes
@@ -1412,17 +1418,22 @@ async fn recover(
     RoutePath(token): RoutePath<Uuid>,
     choice: Option<Json<RecoveryRequest>>,
 ) -> ApiResult<Json<Playback>> {
-    let _permit = app.prepares.try_acquire().map_err(|_| {
-        ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "正在打开其他分集，请稍后重试".to_owned(),
-        )
-    })?;
+    let _permit = tokio::time::timeout(Duration::from_secs(5), app.prepares.acquire())
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "正在打开其他分集，请稍后重试".to_owned(),
+            )
+        })?;
     let (
         media,
         source,
         mut compatible_source,
         cancel,
+        series_id,
         episode,
         scope,
         source_is_avc,
@@ -1438,6 +1449,7 @@ async fn recover(
             current.source.clone(),
             current.compatible_source.clone(),
             current.cancel.clone(),
+            current.series.id.clone(),
             current.episode.clone(),
             current.scope,
             current.avc,
@@ -1445,6 +1457,7 @@ async fn recover(
         )
     };
     let decoder = choice.is_some_and(|choice| choice.decoder);
+    let requested_quality = source.quality;
     if decoder && compatible_source.is_none() && registered_source && !source_is_avc {
         let ladder = tokio::select! {
             biased;
@@ -1452,7 +1465,9 @@ async fn recover(
             result = app.registered.ladder_prefer_avc(&episode) => result.ok(),
         };
         if let Some(ladder) = ladder
-            && let Some(candidate) = ladder.clone().select_with_codec(source.quality, None, true)
+            && let Some(candidate) = ladder
+                .clone()
+                .select_with_codec(requested_quality, None, true)
             && ladder.is_avc(&candidate)
             && candidate.url != source.url
         {
@@ -1463,11 +1478,33 @@ async fn recover(
         PlaybackScope::Full => app.full_media.clone(),
         PlaybackScope::Preview => app.site.media_client.clone(),
     };
-    let (media, source, compatible) = tokio::select! {
+    let primary_attempt = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ApiError::gone()),
-        result = recover_source(&media, source, compatible_source, client, decoder) =>
-            result.map_err(ApiError::upstream)?,
+        result = recover_source(&media, source, compatible_source, client.clone(), decoder) => result,
+    };
+    let (media, source, compatible) = match primary_attempt {
+        Ok(ok) => ok,
+        Err(initial_error) => {
+            // Re-resolve a fresh signed URL ladder (e.g. when a cached or long-lived
+            // playback URL expired or had no distinct backup_url).
+            let fresh = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ApiError::gone()),
+                result = resolve_fresh_recovery(
+                    &app,
+                    &series_id,
+                    &episode,
+                    scope,
+                    registered_source,
+                    requested_quality,
+                    decoder || source_is_avc,
+                    decoder,
+                    client,
+                ) => result,
+            };
+            fresh.map_err(|_| ApiError::upstream(initial_error))?
+        }
     };
     let mut sessions = app.sessions.lock().await;
     let current = sessions
@@ -1507,12 +1544,53 @@ async fn recover(
         scope: next.scope,
     };
     if sessions.len() == MAX_SESSIONS
-        && let Some(index) = sessions.iter().position(|row| row.token != token)
+        && let Some((index, _)) = sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.token != token)
+            .min_by_key(|(_, row)| row.last_used)
     {
         sessions.remove(index);
     }
     sessions.push_back(next);
     Ok(Json(playback))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_fresh_recovery(
+    app: &App,
+    series_id: &str,
+    episode: &str,
+    scope: PlaybackScope,
+    registered_source: bool,
+    quality: u16,
+    prefer_avc: bool,
+    decoder: bool,
+    client: reqwest::Client,
+) -> Result<(RemoteMp4, SelectedSource, bool)> {
+    let ladder = match scope {
+        PlaybackScope::Full if registered_source => {
+            if prefer_avc {
+                app.registered.ladder_prefer_avc(episode).await?
+            } else {
+                app.registered.ladder(episode).await?
+            }
+        }
+        PlaybackScope::Preview => {
+            app.account_site()
+                .await
+                .public_media(series_id, episode)
+                .await?
+        }
+        PlaybackScope::Full => anyhow::bail!("当前播放源不支持刷新地址"),
+    };
+    let selected = ladder
+        .clone()
+        .select_with_codec(quality, None, prefer_avc)
+        .context("未能重新匹配播放清晰度")?;
+    let compatible = decoder && ladder.is_avc(&selected);
+    let media = RemoteMp4::open_source(client, &selected).await?;
+    Ok((media, selected, compatible))
 }
 
 async fn recover_source(
@@ -1636,6 +1714,38 @@ async fn progress(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn acquire_reader_permit(
+    app: &App,
+    media: &MediaSource,
+    method: &Method,
+    cancel: &CancellationToken,
+) -> ApiResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+    // Local cached files and HEAD metadata probes do not open upstream CDN streams,
+    // so they must never starve or block behind remote reader slots.
+    if *method == Method::HEAD || media.is_cached() {
+        return Ok(None);
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ApiError::gone()),
+        acquired = tokio::time::timeout(
+            Duration::from_secs(5),
+            app.readers.clone().acquire_owned(),
+        ) => {
+            let permit = acquired
+                .ok()
+                .and_then(|res| res.ok())
+                .ok_or_else(|| {
+                    ApiError(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "视频缓冲繁忙，请重试".to_owned(),
+                    )
+                })?;
+            Ok(Some(permit))
+        }
+    }
+}
+
 async fn video(
     State(app): State<App>,
     RoutePath(token): RoutePath<Uuid>,
@@ -1651,12 +1761,7 @@ async fn video(
         session.last_used = Instant::now();
         (session.media.clone(), session.cancel.clone())
     };
-    let permit = app.readers.try_acquire_owned().map_err(|_| {
-        ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "视频缓冲繁忙，请重试".to_owned(),
-        )
-    })?;
+    let permit = acquire_reader_permit(&app, &media, &method, &cancel).await?;
     media::serve(&media, method, headers, cancel, permit)
         .await
         .map_err(ApiError::upstream)
@@ -1681,12 +1786,7 @@ async fn session_fmp4(
     };
     let index = cell
         .get_or_try_init(|| async {
-            let _permit = app.readers.acquire().await.map_err(|_| {
-                ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "视频缓冲繁忙，请重试".to_owned(),
-                )
-            })?;
+            let _permit = acquire_reader_permit(app, &media, &Method::GET, &cancel).await?;
             fmp4::Fmp4Index::open(&media, cancel.clone())
                 .await
                 .map(Arc::new)
@@ -1725,12 +1825,7 @@ async fn fmp4_segment(
     RoutePath((token, index_no)): RoutePath<(Uuid, usize)>,
 ) -> ApiResult<Response> {
     let (media, index, cancel) = session_fmp4(&app, token).await?;
-    let _permit = app.readers.acquire().await.map_err(|_| {
-        ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "视频缓冲繁忙，请重试".to_owned(),
-        )
-    })?;
+    let _permit = acquire_reader_permit(&app, &media, &Method::GET, &cancel).await?;
     let bytes = index
         .render_segment(index_no, &media, cancel)
         .await

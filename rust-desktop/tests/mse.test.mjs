@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import assert from "node:assert/strict";
 import test from "node:test";
-import { findSegmentIndex, isWebKitEngine, shouldPreferAvc, shouldUseHighSpeedMse } from "../ui/mse.js";
+import { findSegmentIndex, isSegmentBuffered, isWebKitEngine, shouldPreferAvc, shouldUseHighSpeedMse } from "../ui/mse.js";
 
 test("detects WebKit vs Chromium/Edge engines accurately", () => {
   const macWkWebView = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
@@ -47,4 +47,24 @@ test("prefers AVC when platform lacks native HEVC decoding", () => {
   assert.equal(shouldPreferAvc(hvc1Supported), false);
   assert.equal(shouldPreferAvc(hev1Supported), false);
   assert.equal(shouldPreferAvc(null), false);
+});
+
+test("treats appended tail segment as buffered even when track durations differ slightly", () => {
+  const mkBuffered = ranges => ({
+    length: ranges.length,
+    start: i => ranges[i][0],
+    end: i => ranges[i][1],
+  });
+  const tail = { index: 5, start: 56.0, end: 60.0 };
+  // Audio ended 1.2s before video, so WebKit SourceBuffer.buffered.end stops at 57.2s (< midpoint 58.0s).
+  const intersectionBuffered = mkBuffered([[0, 57.2]]);
+
+  assert.equal(isSegmentBuffered(intersectionBuffered, tail, false, false), false);
+  assert.equal(isSegmentBuffered(intersectionBuffered, tail, true, false), false);
+  assert.equal(isSegmentBuffered(intersectionBuffered, tail, true, true), true);
+
+  // If the browser evicted the tail after seeking back to 0, it should no longer count as buffered.
+  const evictedBuffered = mkBuffered([[0, 20.0]]);
+  assert.equal(isSegmentBuffered(evictedBuffered, tail, true, true), false);
+  assert.equal(isSegmentBuffered(mkBuffered([]), tail, true, true), false);
 });

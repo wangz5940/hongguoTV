@@ -1127,6 +1127,31 @@ function stopPlayback() {
   return state.stopping;
 }
 
+function fallbackFromMse(session, handle, fallbackSeconds, autoplay) {
+  if (state.playing !== session || session.mse !== handle) return;
+  const { video, view } = session;
+  const livePosition = Number.isFinite(video.currentTime) && video.currentTime > 0
+    ? video.currentTime
+    : (Number.isFinite(fallbackSeconds) ? Math.max(0, fallbackSeconds) : 0);
+  session.mse = null;
+  session.mseFailed = true;
+  session.mseSwitching = true;
+  video.src = `media/${session.token}`;
+  session.mseSwitching = false;
+  const restore = () => {
+    if (state.playing !== session) return;
+    if (livePosition > 0 && Number.isFinite(video.duration)) {
+      video.currentTime = Math.min(livePosition, Math.max(0, video.duration - 1));
+    }
+    video.defaultPlaybackRate = view.rate;
+    video.playbackRate = view.rate;
+    if (autoplay && session.wantsPlayback && !view.sleepStopped) {
+      video.play().catch(() => { session.wantsPlayback = false; });
+    }
+  };
+  video.addEventListener("loadedmetadata", restore, { once: true });
+}
+
 function activateHighSpeedMse(session, startSeconds, autoplay) {
   if (state.playing !== session || session.mse || session.mseFailed) return false;
   const { video, view } = session;
@@ -1157,25 +1182,7 @@ function activateHighSpeedMse(session, startSeconds, autoplay) {
         });
       }
     },
-    onError: () => {
-      if (state.playing !== session || session.mse !== handle) return;
-      session.mse = null;
-      session.mseFailed = true;
-      session.mseSwitching = false;
-      video.src = `media/${session.token}`;
-      const restore = () => {
-        if (state.playing !== session) return;
-        if (target > 0 && Number.isFinite(video.duration)) {
-          video.currentTime = Math.min(target, Math.max(0, video.duration - 1));
-        }
-        video.defaultPlaybackRate = view.rate;
-        video.playbackRate = view.rate;
-        if (autoplay && session.wantsPlayback && !view.sleepStopped) {
-          video.play().catch(() => { session.wantsPlayback = false; });
-        }
-      };
-      video.addEventListener("loadedmetadata", restore, { once: true });
-    },
+    onError: () => fallbackFromMse(session, handle, target, autoplay),
   });
   session.mse = handle;
   return true;
@@ -1976,6 +1983,8 @@ async function recoverVideo(session, episode, position = Math.round(session.vide
   const canResume = () => session.wantsPlayback && !view.sleepStopped;
   clearTimeout(session.recoveryTimer);
   clearTimeout(session.frameTimer);
+  // Release any pre-warmed next-episode connections immediately so recovery never competes for reader slots.
+  discardNextPreload(session);
   const decoder = Boolean(options.decoder)
     || video.error?.code === MediaError.MEDIA_ERR_DECODE
     || video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
@@ -1986,24 +1995,63 @@ async function recoverVideo(session, episode, position = Math.round(session.vide
     view.episodeLabel.textContent = "正在切换备用播放源…";
     let playback;
     let candidate;
+    let mseHandle = null;
     try {
       playback = await post(`api/play/${session.token}/recover`, { decoder });
       if (controller.signal.aborted || state.playing !== session) return;
       candidate = node("video");
       candidate.preload = "auto";
       candidate.hidden = true;
+      candidate.playsInline = true;
       view.stage.append(candidate);
-      await prepareVideo(candidate, `media/${playback.token}`, controller.signal);
+      const resume = Math.round(video.currentTime * 1000) || position;
+      let mseFailed = false;
+      if (shouldUseHighSpeedMse(view.rate) && !session.mseFailed) {
+        try {
+          await new Promise((resolve, reject) => {
+            const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            mseHandle = attachHighSpeedMse(candidate, playback.token, {
+              startTime: resume / 1000,
+              onReady: () => {
+                controller.signal.removeEventListener("abort", onAbort);
+                resolve();
+              },
+              onError: error => {
+                controller.signal.removeEventListener("abort", onAbort);
+                reject(error);
+              },
+            });
+          });
+        } catch {
+          mseHandle?.destroy();
+          mseHandle = null;
+          if (controller.signal.aborted || state.playing !== session) return;
+          mseFailed = true;
+          await prepareVideo(candidate, `media/${playback.token}`, controller.signal);
+        }
+      } else {
+        await prepareVideo(candidate, `media/${playback.token}`, controller.signal);
+      }
       if (controller.signal.aborted || state.playing !== session) return;
       // The primary may have recovered while the new source was preparing.
-      const resume = Math.round(video.currentTime * 1000) || position;
-      const prepared = { playback, candidate, autoplay: canResume(), recovered: true };
-      playback = candidate = null;
-      await openPlayer(episode, resume, prepared);
+      const finalResume = Math.round(video.currentTime * 1000) || resume;
+      const prepared = {
+        playback,
+        candidate,
+        mse: mseHandle,
+        mseFailed,
+        autoplay: canResume(),
+        recovered: true,
+        retriedOpen: session.retriedOpen,
+      };
+      playback = candidate = mseHandle = null;
+      await openPlayer(episode, finalResume, prepared);
       return;
     } catch {
       if (controller.signal.aborted || state.playing !== session) return;
     } finally {
+      mseHandle?.destroy();
       if (candidate) {
         candidate.removeAttribute("src");
         candidate.load();
@@ -2015,6 +2063,11 @@ async function recoverVideo(session, episode, position = Math.round(session.vide
   }
   if (state.playing !== session) return;
   const autoplay = canResume();
+  if (!session.retriedOpen) {
+    const resume = Math.round(video.currentTime * 1000) || position;
+    await openPlayer(episode, resume, { autoplay, retriedOpen: true });
+    return;
+  }
   stopPlayback();
   syncControls(view);
   showControls();
@@ -2025,11 +2078,13 @@ function watchStalls(session, episode) {
   const { video } = session;
   const clear = () => clearTimeout(session.recoveryTimer);
   const schedule = () => {
-    if (state.playing !== session || !session.wantsPlayback || session.recovery || video.ended) return;
+    if (state.playing !== session || !session.wantsPlayback || session.recovery || session.mseSwitching || video.ended || video.paused) return;
     if (session.recoveryTimer != null) return;
     session.recoveryTimer = setTimeout(() => {
       session.recoveryTimer = null;
-      if (session.wantsPlayback && !video.ended) recoverVideo(session, episode);
+      if (state.playing === session && session.wantsPlayback && !video.ended && !video.paused && !session.mseSwitching) {
+        recoverVideo(session, episode);
+      }
     }, 10_000);
   };
   for (const event of ["waiting", "stalled"]) video.addEventListener(event, schedule);
@@ -2146,7 +2201,12 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     const autoplay = prepared?.autoplay ?? (view.feed ? state.preferences.feed_autoplay : true);
     const session = { video, playback, token: playback.token, view, sequence: 0, savedAt: 0, queue: Promise.resolve(),
       wantsPlayback: !view.sleepStopped && autoplay, watched: false, playedMs: 0,
-      mse: prepared?.mse || null, mseFailed: Boolean(prepared?.mseFailed), nextPreload: null };
+      mse: prepared?.mse || null, mseFailed: Boolean(prepared?.mseFailed),
+      retriedOpen: Boolean(prepared?.retriedOpen), nextPreload: null };
+    if (session.mse) {
+      const adoptedMse = session.mse;
+      adoptedMse.setErrorHandler?.(() => fallbackFromMse(session, adoptedMse, position / 1000, true));
+    }
     state.playing = session;
     watchStalls(session, episode);
     watchVideoFrames(session, episode);
@@ -2205,9 +2265,14 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       if (next?.available && sameScope) {
         let ready = null;
         if (session.nextPreload?.episodeId === next.id && session.nextPreload.prepared) {
-          ready = session.nextPreload.prepared;
+          const candidateReady = session.nextPreload.prepared;
           session.nextPreload.prepared = null;
           session.nextPreload = null;
+          if (!candidateReady.candidate?.error && (candidateReady.mse || candidateReady.candidate?.readyState >= 2)) {
+            ready = candidateReady;
+          } else {
+            discardPrepared(candidateReady);
+          }
         }
         openPlayer(next, 0, ready);
       }
