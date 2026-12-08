@@ -82,7 +82,7 @@ impl PlaybackModel {
     }
 
     #[cfg(feature = "registered")]
-    pub(crate) fn decode_tab_response(bytes: &[u8], episode: &str) -> Result<Self, ModelError> {
+    pub(crate) fn tab_model(bytes: &[u8], episode: &str) -> Result<Value, ModelError> {
         let root = decode_json(bytes)?;
         check_status(&root)?;
         if root.get("Code").or_else(|| root.get("code")).is_none() {
@@ -90,10 +90,7 @@ impl PlaybackModel {
         }
         let data = root.get("data").ok_or(ModelError::InvalidResponse)?;
         check_status(data)?;
-        Self::from_value(&Self::batch_model(
-            data.get("video_model_data").unwrap_or(data),
-            episode,
-        )?)
+        Self::batch_model(data.get("video_model_data").unwrap_or(data), episode)
     }
 
     fn batch_model(entries: &Value, episode: &str) -> Result<Value, ModelError> {
@@ -135,6 +132,24 @@ impl PlaybackModel {
 
     pub fn into_variants(self) -> Vec<PlaybackVariant> {
         self.variants
+    }
+
+    #[cfg(feature = "registered")]
+    pub(crate) fn has_avc(&self) -> bool {
+        self.variants.iter().any(PlaybackVariant::is_avc)
+    }
+
+    #[cfg(feature = "registered")]
+    pub(crate) fn extend(&mut self, other: Self) {
+        for variant in other.variants {
+            if !self
+                .variants
+                .iter()
+                .any(|existing| existing.url == variant.url)
+            {
+                self.variants.push(variant);
+            }
+        }
     }
 
     pub(crate) fn from_value(value: &Value) -> Result<Self, ModelError> {

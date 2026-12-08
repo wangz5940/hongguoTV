@@ -97,6 +97,8 @@ struct Session {
     fmp4: Arc<OnceCell<Arc<fmp4::Fmp4Index>>>,
     source: SelectedSource,
     compatible_source: Option<SelectedSource>,
+    avc: bool,
+    registered_source: bool,
     scope: PlaybackScope,
     cancel: CancellationToken,
     last_sequence: u64,
@@ -1201,6 +1203,8 @@ struct Selection {
     episode: String,
     quality: Option<u16>,
     scope: Option<PlaybackScope>,
+    #[serde(default)]
+    prefer_avc: bool,
 }
 
 #[derive(Serialize)]
@@ -1258,37 +1262,52 @@ async fn play(
         PlaybackScope::Preview
     });
     let maximum = app.store.preferences().map_err(ApiError::storage)?.quality;
-    let key = PrefetchKey::new(authorization, &selection.series, &episode.id, scope);
+    let key = PrefetchKey::new(
+        authorization,
+        &selection.series,
+        &episode.id,
+        scope,
+        selection.prefer_avc,
+    );
 
-    let (media, source, compatible_source) = if let Some(cached) =
+    let (media, source, compatible_source, source_is_avc, registered_source) = if let Some(cached) =
         app.prefetch.lookup(&key, maximum, selection.quality)
     {
         (
             MediaSource::Cached(cached.file),
             cached.source,
             cached.compatible_source,
+            cached.avc,
+            cached.registered_source,
         )
     } else {
         // Avoid competing with a background download for the exact episode being opened.
         app.prefetch.cancel_if_downloading(&key);
-        let sources = match scope {
+        let (sources, registered_source) = match scope {
             PlaybackScope::Full => match app.sources.for_episode(&selection.series, &episode.id) {
-                Some(ladder) => ladder.clone(),
-                None => app
-                    .registered
-                    .ladder(&episode.id)
-                    .await
-                    .map_err(|error| ApiError::upstream(error.into()))?,
+                Some(ladder) => (ladder.clone(), false),
+                None => {
+                    let ladder = if selection.prefer_avc {
+                        app.registered.ladder_prefer_avc(&episode.id).await
+                    } else {
+                        app.registered.ladder(&episode.id).await
+                    }
+                    .map_err(|error| ApiError::upstream(error.into()))?;
+                    (ladder, true)
+                }
             },
-            PlaybackScope::Preview => site
-                .public_media(&selection.series, &episode.id)
-                .await
-                .map_err(ApiError::upstream)?,
+            PlaybackScope::Preview => (
+                site.public_media(&selection.series, &episode.id)
+                    .await
+                    .map_err(ApiError::upstream)?,
+                false,
+            ),
         };
         let source = sources
             .clone()
-            .select(maximum, selection.quality)
+            .select_with_codec(maximum, selection.quality, selection.prefer_avc)
             .ok_or_else(|| ApiError::bad_request("本集暂未提供所选清晰度"))?;
+        let source_is_avc = sources.is_avc(&source);
         let client = match source.scope {
             PlaybackScope::Full => app.full_media.clone(),
             PlaybackScope::Preview => app.site.media_client.clone(),
@@ -1301,6 +1320,8 @@ async fn play(
             MediaSource::Remote(Arc::new(remote)),
             source,
             compatible_source,
+            source_is_avc,
+            registered_source,
         )
     };
 
@@ -1314,13 +1335,23 @@ async fn play(
         sessions.pop_front();
     }
     let cached = media.is_cached();
-    let recoverable = compatible_source.is_some() || media.can_recover(&source);
+    let recoverable = compatible_source.is_some()
+        || (registered_source && !source_is_avc)
+        || media.can_recover(&source);
     let upcoming: Vec<PrefetchKey> = detail
         .episodes
         .iter()
         .skip(current_index + 1)
         .filter(|row| row.available && row.full == matches!(scope, PlaybackScope::Full))
-        .map(|row| PrefetchKey::new(authorization, &selection.series, &row.id, scope))
+        .map(|row| {
+            PrefetchKey::new(
+                authorization,
+                &selection.series,
+                &row.id,
+                scope,
+                selection.prefer_avc,
+            )
+        })
         .collect();
     sessions.push_back(Session {
         token,
@@ -1335,6 +1366,8 @@ async fn play(
         fmp4: Arc::new(OnceCell::new()),
         source: source.clone(),
         compatible_source,
+        avc: source_is_avc,
+        registered_source,
         scope: source.scope,
         cancel: CancellationToken::new(),
         last_sequence: 0,
@@ -1353,6 +1386,7 @@ async fn play(
             account: app.account.clone(),
             account_revision: authorization,
             maximum_quality: maximum,
+            prefer_avc: selection.prefer_avc,
         },
     );
 
@@ -1384,7 +1418,16 @@ async fn recover(
             "正在打开其他分集，请稍后重试".to_owned(),
         )
     })?;
-    let (media, source, compatible_source, cancel) = {
+    let (
+        media,
+        source,
+        mut compatible_source,
+        cancel,
+        episode,
+        scope,
+        source_is_avc,
+        registered_source,
+    ) = {
         let sessions = app.sessions.lock().await;
         let current = sessions
             .iter()
@@ -1395,12 +1438,35 @@ async fn recover(
             current.source.clone(),
             current.compatible_source.clone(),
             current.cancel.clone(),
+            current.episode.clone(),
+            current.scope,
+            current.avc,
+            current.registered_source,
         )
+    };
+    let decoder = choice.is_some_and(|choice| choice.decoder);
+    if decoder && compatible_source.is_none() && registered_source && !source_is_avc {
+        let ladder = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ApiError::gone()),
+            result = app.registered.ladder_prefer_avc(&episode) => result.ok(),
+        };
+        if let Some(ladder) = ladder
+            && let Some(candidate) = ladder.clone().select_with_codec(source.quality, None, true)
+            && ladder.is_avc(&candidate)
+            && candidate.url != source.url
+        {
+            compatible_source = Some(candidate);
+        }
+    }
+    let client = match scope {
+        PlaybackScope::Full => app.full_media.clone(),
+        PlaybackScope::Preview => app.site.media_client.clone(),
     };
     let (media, source, compatible) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ApiError::gone()),
-        result = recover_source(&media, source, compatible_source, app.full_media.clone(), choice.is_some_and(|choice| choice.decoder)) =>
+        result = recover_source(&media, source, compatible_source, client, decoder) =>
             result.map_err(ApiError::upstream)?,
     };
     let mut sessions = app.sessions.lock().await;
@@ -1424,6 +1490,8 @@ async fn recover(
         fmp4: Arc::new(OnceCell::new()),
         source,
         compatible_source: None,
+        avc: compatible || source_is_avc,
+        registered_source,
         scope: current.scope,
         cancel: CancellationToken::new(),
         last_sequence: 0,

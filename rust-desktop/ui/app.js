@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { attachDanmaku, danmakuOptions } from "./danmaku.js";
 import { discoveryPage, discoveryState } from "./discovery.js";
-import { attachHighSpeedMse, shouldUseHighSpeedMse } from "./mse.js";
+import { attachHighSpeedMse, shouldPreferAvc, shouldUseHighSpeedMse } from "./mse.js";
 import { frameOptions, settingsPage, speedSteps } from "./settings.js";
 
 const shell = document.querySelector("#shell");
@@ -15,7 +15,7 @@ const groupSize = 20;
 const state = {
   section: "home", discovery: discoveryState(), page: 1, query: "", libraryTab: "history", reservationTab: "pending",
   library: { favorites: [], history: [], later: [] }, detail: null, returnPoint: null, detailTrail: [],
-  navigation: null, player: null, playing: null, prepare: null,
+  navigation: null, player: null, playing: null, prepare: null, preferAvc: shouldPreferAvc(),
   stopping: Promise.resolve(), savingPreferences: Promise.resolve(), savingSearch: Promise.resolve(),
   board: "all", feedCategory: "real", feed: null,
   preferences: { theme: "dark", quality: 1080, speed: 100, frame: "fit",
@@ -1117,6 +1117,7 @@ function stopPlayback() {
     session.recovery?.abort();
     session.seasonRequest?.abort();
     clearTimeout(session.recoveryTimer);
+    clearTimeout(session.frameTimer);
     savePosition(session, session.video.ended, true);
     session.video.pause();
     session.video.removeAttribute("src");
@@ -1226,6 +1227,7 @@ function maybePrepareNextEpisode(session) {
         series: view.detail.series.id,
         episode: next.id,
         scope: next.full ? "full" : "preview",
+        prefer_avc: state.preferAvc,
       }, { signal: controller.signal });
       if (controller.signal.aborted || state.playing !== session || session.nextPreload !== preload) return;
       candidate = node("video");
@@ -1893,7 +1895,7 @@ async function switchQuality(view) {
   let playback;
   let candidate;
   try {
-    playback = await post("api/play", { series: view.detail.series.id, episode: episode.id, quality, scope: current.playback.scope });
+    playback = await post("api/play", { series: view.detail.series.id, episode: episode.id, quality, scope: current.playback.scope, prefer_avc: state.preferAvc });
     if (controller.signal.aborted || state.playing !== current) return;
     candidate = node("video");
     candidate.preload = "auto";
@@ -1968,11 +1970,16 @@ async function continueSeason(session) {
   }
 }
 
-async function recoverVideo(session, episode, position = Math.round(session.video.currentTime * 1000)) {
+async function recoverVideo(session, episode, position = Math.round(session.video.currentTime * 1000), options = {}) {
   const { view, video } = session;
   if (state.playing !== session || session.recovery) return;
   const canResume = () => session.wantsPlayback && !view.sleepStopped;
   clearTimeout(session.recoveryTimer);
+  clearTimeout(session.frameTimer);
+  const decoder = Boolean(options.decoder)
+    || video.error?.code === MediaError.MEDIA_ERR_DECODE
+    || video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+  if (decoder) state.preferAvc = true;
   if (session.playback.recoverable) {
     const controller = new AbortController();
     session.recovery = controller;
@@ -1980,10 +1987,7 @@ async function recoverVideo(session, episode, position = Math.round(session.vide
     let playback;
     let candidate;
     try {
-      playback = await post(`api/play/${session.token}/recover`, {
-        decoder: video.error?.code === MediaError.MEDIA_ERR_DECODE
-          || video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED,
-      });
+      playback = await post(`api/play/${session.token}/recover`, { decoder });
       if (controller.signal.aborted || state.playing !== session) return;
       candidate = node("video");
       candidate.preload = "auto";
@@ -2033,6 +2037,44 @@ function watchStalls(session, episode) {
     clear();
     session.recoveryTimer = null;
   });
+}
+
+function watchVideoFrames(session, episode) {
+  const { video } = session;
+  const clear = () => {
+    clearTimeout(session.frameTimer);
+    session.frameTimer = null;
+  };
+  const check = () => {
+    if (state.playing !== session || session.recovery || session.mseSwitching || video.ended) return;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      clear();
+      return;
+    }
+    if (video.readyState < 2) return;
+    if (video.currentTime > 0.25) {
+      clear();
+      state.preferAvc = true;
+      recoverVideo(session, episode, Math.round(video.currentTime * 1000), { decoder: true });
+      return;
+    }
+    if (session.frameTimer != null) return;
+    session.frameTimer = setTimeout(() => {
+      session.frameTimer = null;
+      if (state.playing !== session || session.recovery || session.mseSwitching || video.ended) return;
+      if (video.readyState >= 2 && (video.videoWidth === 0 || video.videoHeight === 0)) {
+        state.preferAvc = true;
+        recoverVideo(session, episode, Math.round(video.currentTime * 1000), { decoder: true });
+      }
+    }, 1200);
+  };
+  for (const event of ["loadeddata", "playing", "timeupdate", "canplay"]) {
+    video.addEventListener(event, check);
+  }
+  video.addEventListener("resize", () => {
+    if (video.videoWidth > 0 && video.videoHeight > 0) clear();
+  });
+  if (video.readyState >= 2) check();
 }
 
 async function openPlayer(episode, position = 0, prepared, feed) {
@@ -2086,6 +2128,7 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     // Read the reply even after navigating away so the abandoned media session can be released.
     const playback = prepared?.playback || await post("api/play", {
       series: detail.series.id, episode: episode.id, scope: episode.full ? "full" : "preview",
+      prefer_avc: state.preferAvc,
     });
     if (controller.signal.aborted) {
       release(playback.token);
@@ -2104,8 +2147,9 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     const session = { video, playback, token: playback.token, view, sequence: 0, savedAt: 0, queue: Promise.resolve(),
       wantsPlayback: !view.sleepStopped && autoplay, watched: false, playedMs: 0,
       mse: prepared?.mse || null, mseFailed: Boolean(prepared?.mseFailed), nextPreload: null };
-    watchStalls(session, episode);
     state.playing = session;
+    watchStalls(session, episode);
+    watchVideoFrames(session, episode);
     video.addEventListener("click", toggleVideo);
     const loaded = () => {
       if (state.playing !== session) return;

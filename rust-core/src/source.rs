@@ -90,12 +90,23 @@ impl Ladder {
     }
 
     pub fn select(self, maximum: u16, exact: Option<u16>) -> Option<SelectedSource> {
-        let qualities: Vec<_> = self
+        self.select_with_codec(maximum, exact, false)
+    }
+
+    /// Select a rendition, preferring H.264/AVC variants over higher-resolution HEVC
+    /// when `prefer_avc` is set (for platforms without an HEVC decoder such as Windows 10).
+    pub fn select_with_codec(
+        self,
+        maximum: u16,
+        exact: Option<u16>,
+        prefer_avc: bool,
+    ) -> Option<SelectedSource> {
+        let has_avc = prefer_avc && self.variants.iter().any(PlaybackVariant::is_avc);
+        let mut quality_set: BTreeSet<u16> = self
             .variants
             .iter()
+            .filter(|row| !has_avc || row.is_avc())
             .map(|row| row.quality)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect();
         let mut variants: Vec<_> = self
             .variants
@@ -107,28 +118,31 @@ impl Ladder {
             .map(|row| Rendition {
                 quality: i32::from(row.quality),
                 avc: row.is_avc(),
-                supported: true,
+                supported: !prefer_avc || row.is_avc(),
             })
             .collect();
         let index = select_rendition(&profiles, i32::from(exact.unwrap_or(maximum)))?;
         let row = variants.swap_remove(index);
+        quality_set.insert(row.quality);
         Some(SelectedSource {
             url: row.url,
             backup_url: row.backup_url,
             referer: self.referer,
             quality: row.quality,
-            qualities,
+            qualities: quality_set.into_iter().collect(),
             scope: self.scope,
             key: row.key,
         })
     }
 
-    pub fn avc_alternative(&self, selected: &SelectedSource) -> Option<SelectedSource> {
-        if self
-            .variants
+    pub fn is_avc(&self, selected: &SelectedSource) -> bool {
+        self.variants
             .iter()
             .any(|row| row.url == selected.url && row.is_avc())
-        {
+    }
+
+    pub fn avc_alternative(&self, selected: &SelectedSource) -> Option<SelectedSource> {
+        if self.is_avc(selected) {
             return None;
         }
         let mut ladder = self.clone();
@@ -435,7 +449,7 @@ impl RemoteMp4 {
             decryption: None,
         };
         let probe = ByteRange { start: 0, end: 31 };
-        let (response, total) = media.request(probe).await?;
+        let (response, total) = media.open_probe(probe).await?;
         let sample = read_limited(response, 32).await?;
         ensure!(
             sample.len() == 32 && &sample[4..8] == b"ftyp",
@@ -443,6 +457,37 @@ impl RemoteMp4 {
         );
         media.total = total;
         Ok(media)
+    }
+
+    async fn open_probe(&mut self, part: ByteRange) -> Result<(Response, u64)> {
+        const MAX_REDIRECTS: usize = 3;
+        for hop in 0..=MAX_REDIRECTS {
+            let mut request = self
+                .client
+                .get(self.url.clone())
+                .header(header::RANGE, part.header())
+                .header(header::ACCEPT_ENCODING, "identity");
+            if let Some(referer) = &self.referer {
+                request = request.header(header::REFERER, referer.as_str());
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("获取视频失败，请检查网络后重试"))?;
+            if hop < MAX_REDIRECTS
+                && response.status().is_redirection()
+                && let Some(location) = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                && let Some(target) = safe_redirect_target(&self.url, location)
+            {
+                self.url = target;
+                continue;
+            }
+            return self.validate_partial_response(response, part);
+        }
+        anyhow::bail!("视频重定向次数过多")
     }
 
     pub fn size(&self) -> u64 {
@@ -454,18 +499,42 @@ impl RemoteMp4 {
     }
 
     async fn request(&self, part: ByteRange) -> Result<(Response, u64)> {
-        let mut request = self
-            .client
-            .get(self.url.clone())
-            .header(header::RANGE, part.header())
-            .header(header::ACCEPT_ENCODING, "identity");
-        if let Some(referer) = &self.referer {
-            request = request.header(header::REFERER, referer.as_str());
+        const MAX_REDIRECTS: usize = 3;
+        let mut url = self.url.clone();
+        for hop in 0..=MAX_REDIRECTS {
+            let mut request = self
+                .client
+                .get(url.clone())
+                .header(header::RANGE, part.header())
+                .header(header::ACCEPT_ENCODING, "identity");
+            if let Some(referer) = &self.referer {
+                request = request.header(header::REFERER, referer.as_str());
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("获取视频失败，请检查网络后重试"))?;
+            if hop < MAX_REDIRECTS
+                && response.status().is_redirection()
+                && let Some(location) = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                && let Some(target) = safe_redirect_target(&url, location)
+            {
+                url = target;
+                continue;
+            }
+            return self.validate_partial_response(response, part);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("获取视频失败，请检查网络后重试"))?;
+        anyhow::bail!("视频重定向次数过多")
+    }
+
+    fn validate_partial_response(
+        &self,
+        response: Response,
+        part: ByteRange,
+    ) -> Result<(Response, u64)> {
         ensure!(
             response.status() == StatusCode::PARTIAL_CONTENT,
             "视频请求失败（HTTP {}）",
@@ -496,6 +565,28 @@ impl RemoteMp4 {
             "视频分段信息异常"
         );
         Ok((response, total))
+    }
+}
+
+fn safe_redirect_target(current: &Url, location: &str) -> Option<Url> {
+    let target = current.join(location).ok()?;
+    if target.scheme() != "https"
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.fragment().is_some()
+    {
+        return None;
+    }
+    match target.host()? {
+        url::Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.');
+            (!domain.is_empty()
+                && !domain.eq_ignore_ascii_case("localhost")
+                && !domain.ends_with(".localhost")
+                && !domain.ends_with(".local"))
+            .then_some(target)
+        }
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => None,
     }
 }
 
@@ -581,6 +672,31 @@ mod tests {
         );
         assert_eq!(ladder.clone().select(480, None).unwrap().quality, 720);
         assert!(ladder.clone().select(1080, Some(480)).is_none());
+        let preferred_avc = ladder.clone().select_with_codec(1080, None, true).unwrap();
+        assert_eq!(preferred_avc.quality, 720);
+        assert_eq!(preferred_avc.url.path(), "/avc.mp4");
+        assert_eq!(preferred_avc.qualities, [720]);
+        assert!(ladder.is_avc(&preferred_avc));
+        assert!(!ladder.is_avc(&primary));
+    }
+
+    #[test]
+    fn redirect_target_allows_public_https_cdn_and_rejects_local_or_insecure_urls() {
+        let base = Url::parse("https://v5-reading-video-a.qznovelvod.com/clip.mp4").unwrap();
+        assert!(
+            safe_redirect_target(
+                &base,
+                "https://edge.bdcgslb.com/v5-reading-video-a.qznovelvod.com/clip.mp4"
+            )
+            .is_some()
+        );
+        assert!(safe_redirect_target(&base, "http://edge.bdcgslb.com/clip.mp4").is_none());
+        assert!(safe_redirect_target(&base, "https://127.0.0.1/clip.mp4").is_none());
+        assert!(safe_redirect_target(&base, "https://[::1]/clip.mp4").is_none());
+        assert!(safe_redirect_target(&base, "https://localhost/clip.mp4").is_none());
+        assert!(
+            safe_redirect_target(&base, "https://user:pass@edge.bdcgslb.com/clip.mp4").is_none()
+        );
     }
 
     #[test]

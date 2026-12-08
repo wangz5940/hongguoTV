@@ -158,10 +158,24 @@ impl RegisteredSource {
     }
 
     pub async fn ladder(&self, episode: &str) -> Result<Ladder, PlaybackError> {
+        self.ladder_with_codec(episode, false).await
+    }
+
+    /// Resolve a playback ladder while actively requesting an H.264/AVC rendition via the
+    /// compatible fallback endpoint when the primary response only contains HEVC variants.
+    pub async fn ladder_prefer_avc(&self, episode: &str) -> Result<Ladder, PlaybackError> {
+        self.ladder_with_codec(episode, true).await
+    }
+
+    async fn ladder_with_codec(
+        &self,
+        episode: &str,
+        prefer_avc: bool,
+    ) -> Result<Ladder, PlaybackError> {
         if !valid_id(episode) {
             return Err(PlaybackError::InvalidEpisode);
         }
-        tokio::time::timeout(Duration::from_secs(12), self.resolve(episode))
+        tokio::time::timeout(Duration::from_secs(12), self.resolve(episode, prefer_avc))
             .await
             .map_err(|_| PlaybackError::Timeout)?
     }
@@ -222,24 +236,34 @@ impl RegisteredSource {
         device.cookie = cookie;
         Ok(device)
     }
-    async fn resolve(&self, episode: &str) -> Result<Ladder, PlaybackError> {
+    async fn resolve(&self, episode: &str, prefer_avc: bool) -> Result<Ladder, PlaybackError> {
         let device = self.identity().await?;
         let result = if let Some(url) = &self.mobile_url {
-            match self.fetch_mobile(url.clone(), episode, &device).await {
-                Err(PlaybackError::EmptyResponse) => match self.fetch_tab(episode, &device).await {
-                    Err(PlaybackError::Model(ModelError::NoPlayableSource)) => {
-                        self.fetch_mobile(self.alternate_mobile_url.clone(), episode, &device)
+            match self
+                .fetch_mobile(url.clone(), episode, &device, prefer_avc)
+                .await
+            {
+                Err(PlaybackError::EmptyResponse) => {
+                    match self.fetch_tab(episode, &device, prefer_avc).await {
+                        Err(PlaybackError::Model(ModelError::NoPlayableSource)) => {
+                            self.fetch_mobile(
+                                self.alternate_mobile_url.clone(),
+                                episode,
+                                &device,
+                                prefer_avc,
+                            )
                             .await
+                        }
+                        result => result,
                     }
-                    result => result,
-                },
+                }
                 Err(PlaybackError::Model(ModelError::NoPlayableSource)) => {
-                    self.fetch(episode, &device).await
+                    self.fetch(episode, &device, prefer_avc).await
                 }
                 result => result,
             }
         } else {
-            self.fetch(episode, &device).await
+            self.fetch(episode, &device, prefer_avc).await
         };
         let mut state = self.session.lock().await;
         if state
@@ -262,6 +286,7 @@ impl RegisteredSource {
         mut url: Url,
         episode: &str,
         device: &Device,
+        prefer_avc: bool,
     ) -> Result<PlaybackModel, PlaybackError> {
         let values = mobile_query(device);
         let payload = json!({
@@ -292,25 +317,14 @@ impl RegisteredSource {
             .map_err(PlaybackError::from_request)?;
         let bytes = response_bytes(response).await?;
         let model = PlaybackModel::single_model(&bytes, episode)?;
-        match PlaybackModel::from_value(&model) {
-            Err(error @ (ModelError::NoPlayableSource | ModelError::InvalidResponse)) => {
-                let url = fallback_url(&model).ok_or(error)?;
-                for codec in ["1", "3"] {
-                    match self.fetch_compatible(with_codec_type(&url, codec)).await {
-                        Err(PlaybackError::Model(ModelError::NoPlayableSource)) => {}
-                        result => return result,
-                    }
-                }
-                Err(ModelError::NoPlayableSource.into())
-            }
-            result => result.map_err(Into::into),
-        }
+        self.resolve_model(&model, prefer_avc, &["1", "3"]).await
     }
 
     async fn fetch_tab(
         &self,
         episode: &str,
         device: &Device,
+        prefer_avc: bool,
     ) -> Result<PlaybackModel, PlaybackError> {
         let mut values = mobile_query(device);
         values.extend(
@@ -344,10 +358,16 @@ impl RegisteredSource {
         }
         let response = request.send().await.map_err(PlaybackError::from_request)?;
         let bytes = response_bytes(response).await?;
-        PlaybackModel::decode_tab_response(&bytes, episode).map_err(Into::into)
+        let model = PlaybackModel::tab_model(&bytes, episode)?;
+        self.resolve_model(&model, prefer_avc, &[]).await
     }
 
-    async fn fetch(&self, episode: &str, device: &Device) -> Result<PlaybackModel, PlaybackError> {
+    async fn fetch(
+        &self,
+        episode: &str,
+        device: &Device,
+        prefer_avc: bool,
+    ) -> Result<PlaybackModel, PlaybackError> {
         let now = now_ms();
         let query = playback_query(device, now);
         let body=format!("{{\"biz_param\":{{\"need_all_video_definition\":true,\"video_platform\":3}},\"content_type\":1,\"video_id\":\"{episode}\"}}").into_bytes();
@@ -372,11 +392,48 @@ impl RegisteredSource {
             .map_err(PlaybackError::from_request)?;
         let bytes = response_bytes(response).await?;
         let model = PlaybackModel::single_model(&bytes, episode)?;
-        match PlaybackModel::from_value(&model) {
-            Ok(model) => Ok(model),
-            Err(error @ (ModelError::NoPlayableSource | ModelError::InvalidResponse)) => {
-                self.fetch_compatible(fallback_url(&model).ok_or(error)?)
+        self.resolve_model(&model, prefer_avc, &[]).await
+    }
+
+    async fn resolve_model(
+        &self,
+        model: &Value,
+        prefer_avc: bool,
+        fallback_codecs: &[&str],
+    ) -> Result<PlaybackModel, PlaybackError> {
+        match PlaybackModel::from_value(model) {
+            Ok(mut parsed) => {
+                if prefer_avc
+                    && !parsed.has_avc()
+                    && let Some(url) = fallback_url(model)
+                    && let Ok(Ok(avc)) = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        self.fetch_compatible(with_avc_codec(&url)),
+                    )
                     .await
+                {
+                    parsed.extend(avc);
+                }
+                Ok(parsed)
+            }
+            Err(error @ (ModelError::NoPlayableSource | ModelError::InvalidResponse)) => {
+                let url = fallback_url(model).ok_or(error)?;
+                if prefer_avc {
+                    match self.fetch_compatible(with_avc_codec(&url)).await {
+                        Err(PlaybackError::Model(ModelError::NoPlayableSource)) => {}
+                        result => return result,
+                    }
+                }
+                if fallback_codecs.is_empty() {
+                    return self.fetch_compatible(url).await;
+                }
+                for codec in fallback_codecs {
+                    match self.fetch_compatible(with_codec_type(&url, codec)).await {
+                        Err(PlaybackError::Model(ModelError::NoPlayableSource)) => {}
+                        result => return result,
+                    }
+                }
+                Err(ModelError::NoPlayableSource.into())
             }
             Err(error) => Err(error.into()),
         }
@@ -591,6 +648,21 @@ fn with_codec_type(endpoint: &Url, codec: &str) -> Url {
         .clear()
         .extend_pairs(query)
         .append_pair("codec_type", codec);
+    url
+}
+
+/// Request H.264/AVC from the fallback API by dropping `encode_user_tag`
+/// (which otherwise pins upstream to HEVC/bytevc1) and setting `codec_type=0`.
+fn with_avc_codec(endpoint: &Url) -> Url {
+    let mut url = endpoint.clone();
+    let query: Vec<_> = endpoint
+        .query_pairs()
+        .filter(|(name, _)| name != "codec_type" && name != "encode_user_tag")
+        .collect();
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(query)
+        .append_pair("codec_type", "0");
     url
 }
 fn registration_payload(now: u64) -> Value {
@@ -1156,5 +1228,44 @@ mod tests {
         ] {
             assert!(parse_device(&device).is_err());
         }
+    }
+
+    #[test]
+    fn avc_fallback_url_strips_encode_user_tag_and_sets_codec_type_zero() {
+        let endpoint = Url::parse(
+            "https://v.example/video/openapi/v1/?action=GetPlayInfo&codec_type=3&encode_user_tag=foo_hevc&video_id=123",
+        )
+        .unwrap();
+        let rewritten = with_avc_codec(&endpoint);
+        let pairs: BTreeMap<_, _> = rewritten.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("action").map(String::as_str), Some("GetPlayInfo"));
+        assert_eq!(pairs.get("video_id").map(String::as_str), Some("123"));
+        assert_eq!(pairs.get("codec_type").map(String::as_str), Some("0"));
+        assert!(!pairs.contains_key("encode_user_tag"));
+    }
+
+    #[test]
+    fn playback_model_extend_merges_unique_avc_variants() {
+        let mut primary = PlaybackModel::from_value(&json!({
+            "video_list": [
+                {"quality_desc": "720p", "codec_type": "h265", "main_url": "https://media.example/hevc.mp4"}
+            ]
+        }))
+        .unwrap();
+        assert!(!primary.has_avc());
+        let fallback = PlaybackModel::from_value(&json!({
+            "video_list": [
+                {"quality_desc": "720p", "codec_type": "h265", "main_url": "https://media.example/hevc.mp4"},
+                {"quality_desc": "720p", "codec_type": "h264", "main_url": "https://media.example/avc.mp4"}
+            ]
+        }))
+        .unwrap();
+        primary.extend(fallback);
+        assert!(primary.has_avc());
+        assert_eq!(primary.variants().len(), 2);
+        let ladder = Ladder::registered(primary);
+        let chosen = ladder.clone().select_with_codec(1080, None, true).unwrap();
+        assert_eq!(chosen.url.path(), "/avc.mp4");
+        assert!(ladder.is_avc(&chosen));
     }
 }

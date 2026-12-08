@@ -8,7 +8,7 @@
 //! after all file handles close, keeping cleanup safe on both Windows and macOS.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -42,6 +42,7 @@ pub(crate) struct PrefetchKey {
     pub(crate) series_id: String,
     pub(crate) episode_id: String,
     pub(crate) full: bool,
+    pub(crate) prefer_avc: bool,
 }
 
 impl PrefetchKey {
@@ -50,12 +51,14 @@ impl PrefetchKey {
         series_id: impl Into<String>,
         episode_id: impl Into<String>,
         scope: PlaybackScope,
+        prefer_avc: bool,
     ) -> Self {
         Self {
             account_revision,
             series_id: series_id.into(),
             episode_id: episode_id.into(),
             full: matches!(scope, PlaybackScope::Full),
+            prefer_avc,
         }
     }
 
@@ -73,6 +76,8 @@ pub(crate) struct CachedEpisode {
     pub(crate) file: Arc<CachedFile>,
     pub(crate) source: SelectedSource,
     pub(crate) compatible_source: Option<SelectedSource>,
+    pub(crate) avc: bool,
+    pub(crate) registered_source: bool,
     pub(crate) requested_maximum: u16,
     last_used: Instant,
 }
@@ -86,6 +91,7 @@ pub(crate) struct PrefetchContext {
     pub(crate) account: Arc<Account>,
     pub(crate) account_revision: Uuid,
     pub(crate) maximum_quality: u16,
+    pub(crate) prefer_avc: bool,
 }
 
 struct PrefetchState {
@@ -168,6 +174,8 @@ impl PrefetchManager {
             .keys()
             .filter(|k| k.account_revision == account_revision && k.series_id == series_id)
             .map(|k| k.episode_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
@@ -298,24 +306,39 @@ impl PrefetchManager {
         ctx: &PrefetchContext,
         cancel: &CancellationToken,
     ) -> Result<CachedEpisode> {
-        let sources = match key.scope() {
+        let (sources, registered_source) = match key.scope() {
             PlaybackScope::Full => match ctx.sources.for_episode(&key.series_id, &key.episode_id) {
-                Some(ladder) => ladder.clone(),
-                None => cancel
-                    .run_until_cancelled(ctx.registered.ladder(&key.episode_id))
-                    .await
-                    .context("预缓存已取消")?
-                    .map_err(anyhow::Error::from)?,
+                Some(ladder) => (ladder.clone(), false),
+                None => {
+                    let ladder = if ctx.prefer_avc {
+                        cancel
+                            .run_until_cancelled(ctx.registered.ladder_prefer_avc(&key.episode_id))
+                            .await
+                            .context("预缓存已取消")?
+                            .map_err(anyhow::Error::from)?
+                    } else {
+                        cancel
+                            .run_until_cancelled(ctx.registered.ladder(&key.episode_id))
+                            .await
+                            .context("预缓存已取消")?
+                            .map_err(anyhow::Error::from)?
+                    };
+                    (ladder, true)
+                }
             },
-            PlaybackScope::Preview => cancel
-                .run_until_cancelled(ctx.site.public_media(&key.series_id, &key.episode_id))
-                .await
-                .context("预缓存已取消")??,
+            PlaybackScope::Preview => (
+                cancel
+                    .run_until_cancelled(ctx.site.public_media(&key.series_id, &key.episode_id))
+                    .await
+                    .context("预缓存已取消")??,
+                false,
+            ),
         };
         let source = sources
             .clone()
-            .select(ctx.maximum_quality, None)
+            .select_with_codec(ctx.maximum_quality, None, ctx.prefer_avc)
             .context("无可用清晰度")?;
+        let avc = sources.is_avc(&source);
         let compatible_source = sources.avc_alternative(&source);
         let client = match source.scope {
             PlaybackScope::Full => ctx.full_media.clone(),
@@ -330,6 +353,8 @@ impl PrefetchManager {
             file,
             source,
             compatible_source,
+            avc,
+            registered_source,
             requested_maximum: ctx.maximum_quality,
             last_used: Instant::now(),
         })
@@ -517,20 +542,24 @@ mod tests {
 
         let rev_a = Uuid::new_v4();
         let rev_b = Uuid::new_v4();
-        let key_a = PrefetchKey::new(rev_a, "s1", "e1", PlaybackScope::Full);
-        let key_b = PrefetchKey::new(rev_b, "s1", "e1", PlaybackScope::Full);
+        let key_a = PrefetchKey::new(rev_a, "s1", "e1", PlaybackScope::Full, false);
+        let key_a_avc = PrefetchKey::new(rev_a, "s1", "e1", PlaybackScope::Full, true);
+        let key_b = PrefetchKey::new(rev_b, "s1", "e1", PlaybackScope::Full, false);
         manager.insert_entry(
             key_a.clone(),
             CachedEpisode {
                 file: cached,
                 source: dummy_source(720),
                 compatible_source: None,
+                avc: false,
+                registered_source: true,
                 requested_maximum: 1080,
                 last_used: Instant::now(),
             },
         );
-        // Same account & matching preference hits cache; other account or quality misses.
+        // Same account & matching preference hits cache; other account, codec preference, or quality misses.
         assert!(manager.lookup(&key_a, 1080, None).is_some());
+        assert!(manager.lookup(&key_a_avc, 1080, None).is_none());
         assert!(manager.lookup(&key_a, 720, None).is_none());
         assert!(manager.lookup(&key_a, 1080, Some(720)).is_some());
         assert!(manager.lookup(&key_a, 1080, Some(1080)).is_none());
@@ -561,9 +590,9 @@ mod tests {
         std::fs::write(&p2, vec![2u8; 40]).unwrap();
         std::fs::write(&p3, vec![3u8; 40]).unwrap();
 
-        let k1 = PrefetchKey::new(rev, "s1", "e1", PlaybackScope::Full);
-        let k2 = PrefetchKey::new(rev, "s1", "e2", PlaybackScope::Full);
-        let k3 = PrefetchKey::new(rev, "s1", "e3", PlaybackScope::Full);
+        let k1 = PrefetchKey::new(rev, "s1", "e1", PlaybackScope::Full, false);
+        let k2 = PrefetchKey::new(rev, "s1", "e2", PlaybackScope::Full, false);
+        let k3 = PrefetchKey::new(rev, "s1", "e3", PlaybackScope::Full, false);
         {
             let mut state = manager.state.lock().unwrap();
             state.active_window.insert(k2.clone());
@@ -575,6 +604,8 @@ mod tests {
                 file: Arc::new(CachedFile::new(p1.clone(), 40)),
                 source: dummy_source(720),
                 compatible_source: None,
+                avc: false,
+                registered_source: true,
                 requested_maximum: 1080,
                 last_used: Instant::now(),
             },
@@ -585,6 +616,8 @@ mod tests {
                 file: Arc::new(CachedFile::new(p2.clone(), 40)),
                 source: dummy_source(720),
                 compatible_source: None,
+                avc: false,
+                registered_source: true,
                 requested_maximum: 1080,
                 last_used: Instant::now(),
             },
@@ -595,6 +628,8 @@ mod tests {
                 file: Arc::new(CachedFile::new(p3.clone(), 40)),
                 source: dummy_source(720),
                 compatible_source: None,
+                avc: false,
+                registered_source: true,
                 requested_maximum: 1080,
                 last_used: Instant::now(),
             },

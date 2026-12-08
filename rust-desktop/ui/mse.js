@@ -15,6 +15,16 @@ export function shouldUseHighSpeedMse(rate, ua) {
   return rate > 2 && typeof MediaSource === "function" && isWebKitEngine(ua);
 }
 
+// Windows 10 WebView2 lacks an HEVC decoder by default and silently renders
+// HEVC streams as a black screen with audio. Probe HEVC playback support so
+// platforms without native HEVC decoding request H.264/AVC upfront.
+export function shouldPreferAvc(videoLike) {
+  const probe = videoLike ?? (typeof document === "object" ? document.createElement("video") : null);
+  if (!probe || typeof probe.canPlayType !== "function") return false;
+  return probe.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') !== "probably"
+    && probe.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"') !== "probably";
+}
+
 export function findSegmentIndex(segments, time) {
   if (!segments.length) return -1;
   const target = Number.isFinite(time) ? Math.max(0, time) : 0;

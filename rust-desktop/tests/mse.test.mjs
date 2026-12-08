@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import assert from "node:assert/strict";
 import test from "node:test";
-import { findSegmentIndex, isWebKitEngine, shouldUseHighSpeedMse } from "../ui/mse.js";
+import { findSegmentIndex, isWebKitEngine, shouldPreferAvc, shouldUseHighSpeedMse } from "../ui/mse.js";
 
 test("detects WebKit vs Chromium/Edge engines accurately", () => {
   const macWkWebView = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
@@ -34,4 +34,17 @@ test("maps timestamps to PTS-aligned segment indices", () => {
   assert.equal(findSegmentIndex(segments, 10.133), 2);
   assert.equal(findSegmentIndex(segments, 999), 2);
   assert.equal(findSegmentIndex([], 1), -1);
+});
+
+test("prefers AVC when platform lacks native HEVC decoding", () => {
+  const noHevc = { canPlayType: () => "" };
+  const maybeOnly = { canPlayType: () => "maybe" };
+  const hvc1Supported = { canPlayType: mime => (mime.includes("hvc1") ? "probably" : "") };
+  const hev1Supported = { canPlayType: mime => (mime.includes("hev1") ? "probably" : "") };
+
+  assert.equal(shouldPreferAvc(noHevc), true);
+  assert.equal(shouldPreferAvc(maybeOnly), true);
+  assert.equal(shouldPreferAvc(hvc1Supported), false);
+  assert.equal(shouldPreferAvc(hev1Supported), false);
+  assert.equal(shouldPreferAvc(null), false);
 });

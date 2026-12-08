@@ -42,11 +42,21 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
-        println!("hongguo-desktop [--serve | --version]\n--serve  仅启动本机服务，用于开发和验证");
+        println!(
+            "hongguo-desktop [--serve | --disable-gpu | --version]\n             --serve        仅启动本机服务，用于开发和验证\n             --disable-gpu  在 Windows 上禁用 WebView2 硬件加速（用于排查窗口黑屏）"
+        );
         return Ok(());
     }
-    let serve = args.as_slice() == ["--serve"];
-    anyhow::ensure!(serve || args.is_empty(), "未知参数，请使用 --help");
+    let mut serve = false;
+    let mut disable_gpu = std::env::var("HONGGUO_DISABLE_GPU")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "TRUE"));
+    for arg in &args {
+        match arg.as_str() {
+            "--serve" => serve = true,
+            "--disable-gpu" => disable_gpu = true,
+            _ => anyhow::bail!("未知参数，请使用 --help"),
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -59,7 +69,7 @@ fn run() -> Result<()> {
             .block_on(tokio::signal::ctrl_c())
             .context("等待退出信号失败")?;
     } else {
-        desktop(runtime, server, data_dir)?;
+        desktop(runtime, server, data_dir, disable_gpu)?;
     }
     Ok(())
 }
@@ -69,6 +79,7 @@ fn desktop(
     runtime: tokio::runtime::Runtime,
     server: server::RunningServer,
     data_dir: std::path::PathBuf,
+    disable_gpu: bool,
 ) -> Result<()> {
     use tao::{
         dpi::LogicalSize,
@@ -100,10 +111,20 @@ fn desktop(
         wry::WebContext::new(Some(webview_dir))
     };
     #[cfg(target_os = "windows")]
-    let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+        if disable_gpu {
+            builder.with_additional_browser_args(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-gpu",
+            )
+        } else {
+            builder
+        }
+    };
     #[cfg(not(target_os = "windows"))]
     let builder = {
-        let _ = &data_dir;
+        let _ = (&data_dir, disable_gpu);
         WebViewBuilder::new()
     };
     #[cfg(target_os = "windows")]
@@ -161,6 +182,7 @@ fn desktop(
     _runtime: tokio::runtime::Runtime,
     _server: server::RunningServer,
     _data_dir: std::path::PathBuf,
+    _disable_gpu: bool,
 ) -> Result<()> {
     anyhow::bail!("当前构建仅支持 --serve，桌面窗口需要 macOS 或 Windows")
 }
