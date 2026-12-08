@@ -27,7 +27,7 @@ use hongguo_playback::source::{
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -35,14 +35,18 @@ use uuid::Uuid;
 use crate::account::{Account, AccountStatus};
 use crate::backup;
 use crate::catalog::{Category, Detail, PreviewUnavailable, RankBoard, Series, Site, valid_id};
+use crate::fmp4;
 use crate::library::{LibraryStore, Preferences, WatchPosition};
-use crate::media;
+use crate::media::{self, MediaSource};
+use crate::prefetch::{PrefetchContext, PrefetchKey, PrefetchManager};
 use crate::updates;
 
 #[path = "cloud_library.rs"]
 mod cloud_library;
 
-const MAX_SESSIONS: usize = 4;
+const MAX_SESSIONS: usize = 6;
+
+type DetailCache = HashMap<(Uuid, String), (Instant, CachedSeries)>;
 
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -89,7 +93,8 @@ struct Session {
     account_revision: Uuid,
     last_cloud_upload: Option<Instant>,
     danmaku_cursors: VecDeque<(Uuid, DanmakuCursor)>,
-    media: Arc<RemoteMp4>,
+    media: MediaSource,
+    fmp4: Arc<OnceCell<Arc<fmp4::Fmp4Index>>>,
     source: SelectedSource,
     compatible_source: Option<SelectedSource>,
     scope: PlaybackScope,
@@ -117,9 +122,43 @@ struct App {
     sources: Arc<AuthorizedSources>,
     full_media: reqwest::Client,
     sessions: Arc<Mutex<VecDeque<Session>>>,
+    detail_cache: Arc<Mutex<DetailCache>>,
+    prefetch: PrefetchManager,
     readers: Arc<Semaphore>,
     prepares: Arc<Semaphore>,
     update_download: Arc<Semaphore>,
+}
+
+#[derive(Clone)]
+struct CachedEpisodeMeta {
+    id: String,
+    number: usize,
+    available: bool,
+    full: bool,
+}
+
+#[derive(Clone)]
+struct CachedSeries {
+    series: Series,
+    episodes: Vec<CachedEpisodeMeta>,
+}
+
+impl CachedSeries {
+    fn from_detail(detail: &Detail) -> Self {
+        Self {
+            series: detail.series.clone(),
+            episodes: detail
+                .episodes
+                .iter()
+                .map(|row| CachedEpisodeMeta {
+                    id: row.id.clone(),
+                    number: row.number,
+                    available: row.available,
+                    full: row.full,
+                })
+                .collect(),
+        }
+    }
 }
 
 impl App {
@@ -128,18 +167,51 @@ impl App {
     }
 
     async fn detail(&self, site: &Site, id: &str) -> Result<Detail> {
-        site.full_detail(id, &self.social).await
+        let detail = site.full_detail(id, &self.social).await?;
+        let revision = self.account.authorization().await.0;
+        let snapshot = CachedSeries::from_detail(&detail);
+        let mut cache = self.detail_cache.lock().await;
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert((revision, id.to_owned()), (Instant::now(), snapshot));
+        Ok(detail)
+    }
+
+    async fn detail_for_play(
+        &self,
+        site: &Site,
+        revision: Uuid,
+        series_id: &str,
+        episode_id: &str,
+    ) -> Result<CachedSeries> {
+        {
+            let cache = self.detail_cache.lock().await;
+            if let Some((at, detail)) = cache.get(&(revision, series_id.to_owned()))
+                && at.elapsed() < Duration::from_secs(300)
+                && detail
+                    .episodes
+                    .iter()
+                    .any(|row| row.id == episode_id && row.available)
+            {
+                return Ok(detail.clone());
+            }
+        }
+        let detail = self.detail(site, series_id).await?;
+        Ok(CachedSeries::from_detail(&detail))
     }
 }
 
 pub struct RunningServer {
     pub url: String,
     task: JoinHandle<()>,
+    prefetch: PrefetchManager,
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.task.abort();
+        self.prefetch.shutdown();
     }
 }
 
@@ -174,10 +246,13 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
         sources: Arc::new(sources),
         full_media: authorized_media_client()?,
         sessions: Arc::new(Mutex::new(VecDeque::new())),
+        detail_cache: Arc::new(Mutex::new(HashMap::new())),
+        prefetch: PrefetchManager::new(data_dir),
         readers: Arc::new(Semaphore::new(6)),
         prepares: Arc::new(Semaphore::new(4)),
         update_download: Arc::new(Semaphore::new(1)),
     };
+    let prefetch = app.prefetch.clone();
     let account = app.account.clone();
     tokio::spawn(async move { account.restore().await });
     let routes = Router::new()
@@ -214,6 +289,15 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
                 asset(
                     "text/javascript; charset=utf-8",
                     include_bytes!("../ui/settings.js"),
+                )
+            }),
+        )
+        .route(
+            "/mse.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../ui/mse.js"),
                 )
             }),
         )
@@ -300,6 +384,7 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
         )
         .route("/api/favorite", post(favorite))
         .route("/api/later", post(later))
+        .route("/api/prefetch/{series}", get(prefetch_status))
         .route("/api/play", post(play))
         .route("/api/play/{token}", delete(stop))
         .route("/api/play/{token}/progress", post(progress))
@@ -307,6 +392,9 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
         .route("/api/play/{token}/next-season", get(next_season))
         .route("/api/play/{token}/danmaku", get(danmaku))
         .route("/media/{token}", get(video))
+        .route("/media/{token}/fmp4/manifest", get(fmp4_manifest))
+        .route("/media/{token}/fmp4/init", get(fmp4_init))
+        .route("/media/{token}/fmp4/segment/{index}", get(fmp4_segment))
         .with_state(app);
     let router = Router::new()
         .nest(&route, routes)
@@ -320,7 +408,11 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
             eprintln!("桌面播放服务已停止");
         }
     });
-    Ok(RunningServer { url, task })
+    Ok(RunningServer {
+        url,
+        task,
+        prefetch,
+    })
 }
 
 async fn guard(request: Request, next: Next, authority: &str, origin: &str) -> Response {
@@ -347,7 +439,7 @@ async fn guard(request: Request, next: Next, authority: &str, origin: &str) -> R
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'self'; img-src 'self' https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        "default-src 'self'; img-src 'self' https:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     ));
     response
 }
@@ -663,6 +755,8 @@ async fn account_logout(State(app): State<App>) -> ApiResult<Json<AccountStatus>
     let mut sessions = app.sessions.lock().await;
     let status = app.account.logout().await.map_err(ApiError::storage)?;
     sessions.clear();
+    app.detail_cache.lock().await.clear();
+    app.prefetch.clear();
     Ok(Json(status))
 }
 
@@ -1113,10 +1207,23 @@ struct Selection {
 struct Playback {
     recoverable: bool,
     compatible: bool,
+    cached: bool,
     token: Uuid,
     quality: u16,
     qualities: Vec<u16>,
     scope: PlaybackScope,
+}
+
+async fn prefetch_status(
+    State(app): State<App>,
+    RoutePath(series): RoutePath<String>,
+) -> ApiResult<impl IntoResponse> {
+    if !valid_id(&series) {
+        return Err(ApiError::bad_request("剧集编号无效"));
+    }
+    let revision = app.account.authorization().await.0;
+    let episodes = app.prefetch.cached_episodes(revision, &series);
+    Ok(Json(serde_json::json!({ "episodes": episodes })))
 }
 
 async fn play(
@@ -1135,46 +1242,68 @@ async fn play(
     let (authorization, cookie) = app.account.authorization().await;
     let site = app.site.with_cookie(cookie);
     let detail = app
-        .detail(&site, &selection.series)
+        .detail_for_play(&site, authorization, &selection.series, &selection.episode)
         .await
         .map_err(ApiError::upstream)?;
     let episode_count = detail.episodes.len();
-    let episode = detail
+    let current_index = detail
         .episodes
-        .into_iter()
-        .find(|row| row.id == selection.episode && row.available)
+        .iter()
+        .position(|row| row.id == selection.episode && row.available)
         .ok_or_else(|| ApiError::upstream(PreviewUnavailable.into()))?;
+    let episode = detail.episodes[current_index].clone();
     let scope = selection.scope.unwrap_or(if episode.full {
         PlaybackScope::Full
     } else {
         PlaybackScope::Preview
     });
-    let sources = match scope {
-        PlaybackScope::Full => match app.sources.for_episode(&selection.series, &episode.id) {
-            Some(ladder) => ladder.clone(),
-            None => app
-                .registered
-                .ladder(&episode.id)
-                .await
-                .map_err(|error| ApiError::upstream(error.into()))?,
-        },
-        PlaybackScope::Preview => site
-            .public_media(&selection.series, &episode.id)
-            .await
-            .map_err(ApiError::upstream)?,
-    };
     let maximum = app.store.preferences().map_err(ApiError::storage)?.quality;
-    let source = sources
-        .clone()
-        .select(maximum, selection.quality)
-        .ok_or_else(|| ApiError::bad_request("本集暂未提供所选清晰度"))?;
-    let client = match source.scope {
-        PlaybackScope::Full => app.full_media.clone(),
-        PlaybackScope::Preview => app.site.media_client.clone(),
+    let key = PrefetchKey::new(authorization, &selection.series, &episode.id, scope);
+
+    let (media, source, compatible_source) = if let Some(cached) =
+        app.prefetch.lookup(&key, maximum, selection.quality)
+    {
+        (
+            MediaSource::Cached(cached.file),
+            cached.source,
+            cached.compatible_source,
+        )
+    } else {
+        // Avoid competing with a background download for the exact episode being opened.
+        app.prefetch.cancel_if_downloading(&key);
+        let sources = match scope {
+            PlaybackScope::Full => match app.sources.for_episode(&selection.series, &episode.id) {
+                Some(ladder) => ladder.clone(),
+                None => app
+                    .registered
+                    .ladder(&episode.id)
+                    .await
+                    .map_err(|error| ApiError::upstream(error.into()))?,
+            },
+            PlaybackScope::Preview => site
+                .public_media(&selection.series, &episode.id)
+                .await
+                .map_err(ApiError::upstream)?,
+        };
+        let source = sources
+            .clone()
+            .select(maximum, selection.quality)
+            .ok_or_else(|| ApiError::bad_request("本集暂未提供所选清晰度"))?;
+        let client = match source.scope {
+            PlaybackScope::Full => app.full_media.clone(),
+            PlaybackScope::Preview => app.site.media_client.clone(),
+        };
+        let remote = RemoteMp4::open_source(client, &source)
+            .await
+            .map_err(ApiError::upstream)?;
+        let compatible_source = sources.avc_alternative(&source);
+        (
+            MediaSource::Remote(Arc::new(remote)),
+            source,
+            compatible_source,
+        )
     };
-    let media = RemoteMp4::open_source(client, &source)
-        .await
-        .map_err(ApiError::upstream)?;
+
     let token = Uuid::new_v4();
     let mut sessions = app.sessions.lock().await;
     if authorization != app.account.authorization().await.0 {
@@ -1184,8 +1313,15 @@ async fn play(
     if sessions.len() == MAX_SESSIONS {
         sessions.pop_front();
     }
-    let compatible_source = sources.avc_alternative(&source);
+    let cached = media.is_cached();
     let recoverable = compatible_source.is_some() || media.can_recover(&source);
+    let upcoming: Vec<PrefetchKey> = detail
+        .episodes
+        .iter()
+        .skip(current_index + 1)
+        .filter(|row| row.available && row.full == matches!(scope, PlaybackScope::Full))
+        .map(|row| PrefetchKey::new(authorization, &selection.series, &row.id, scope))
+        .collect();
     sessions.push_back(Session {
         token,
         series: detail.series,
@@ -1195,7 +1331,8 @@ async fn play(
         account_revision: authorization,
         last_cloud_upload: None,
         danmaku_cursors: VecDeque::new(),
-        media: Arc::new(media),
+        media,
+        fmp4: Arc::new(OnceCell::new()),
         source: source.clone(),
         compatible_source,
         scope: source.scope,
@@ -1203,9 +1340,26 @@ async fn play(
         last_sequence: 0,
         last_used: Instant::now(),
     });
+    drop(sessions);
+
+    app.prefetch.schedule(
+        key,
+        upcoming,
+        PrefetchContext {
+            registered: app.registered.clone(),
+            site,
+            sources: app.sources.clone(),
+            full_media: app.full_media.clone(),
+            account: app.account.clone(),
+            account_revision: authorization,
+            maximum_quality: maximum,
+        },
+    );
+
     Ok(Json(Playback {
         recoverable,
         compatible: false,
+        cached,
         token,
         quality: source.quality,
         qualities: source.qualities,
@@ -1266,7 +1420,8 @@ async fn recover(
         account_revision: current.account_revision,
         last_cloud_upload: current.last_cloud_upload,
         danmaku_cursors: VecDeque::new(),
-        media: Arc::new(media),
+        media: MediaSource::Remote(Arc::new(media)),
+        fmp4: Arc::new(OnceCell::new()),
         source,
         compatible_source: None,
         scope: current.scope,
@@ -1277,6 +1432,7 @@ async fn recover(
     let playback = Playback {
         recoverable: false,
         compatible,
+        cached: false,
         token: next.token,
         quality: next.source.quality,
         qualities: next.source.qualities.clone(),
@@ -1292,7 +1448,7 @@ async fn recover(
 }
 
 async fn recover_source(
-    media: &RemoteMp4,
+    media: &MediaSource,
     primary: SelectedSource,
     mut compatible: Option<SelectedSource>,
     client: reqwest::Client,
@@ -1305,7 +1461,11 @@ async fn recover_source(
             Err(_) => {}
         }
     }
-    match media.recover(&primary).await {
+    let recovered = match media {
+        MediaSource::Remote(remote) => remote.recover(&primary).await,
+        MediaSource::Cached(_) => RemoteMp4::open_source(client.clone(), &primary).await,
+    };
+    match recovered {
         Ok(media) => Ok((media, primary, false)),
         Err(error) => {
             let candidate = compatible.ok_or(error)?;
@@ -1432,4 +1592,87 @@ async fn video(
     media::serve(&media, method, headers, cancel, permit)
         .await
         .map_err(ApiError::upstream)
+}
+
+async fn session_fmp4(
+    app: &App,
+    token: Uuid,
+) -> ApiResult<(MediaSource, Arc<fmp4::Fmp4Index>, CancellationToken)> {
+    let (media, cell, cancel) = {
+        let mut sessions = app.sessions.lock().await;
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.token == token)
+            .ok_or_else(ApiError::gone)?;
+        session.last_used = Instant::now();
+        (
+            session.media.clone(),
+            session.fmp4.clone(),
+            session.cancel.clone(),
+        )
+    };
+    let index = cell
+        .get_or_try_init(|| async {
+            let _permit = app.readers.acquire().await.map_err(|_| {
+                ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "视频缓冲繁忙，请重试".to_owned(),
+                )
+            })?;
+            fmp4::Fmp4Index::open(&media, cancel.clone())
+                .await
+                .map(Arc::new)
+                .map_err(ApiError::upstream)
+        })
+        .await?
+        .clone();
+    Ok((media, index, cancel))
+}
+
+async fn fmp4_manifest(
+    State(app): State<App>,
+    RoutePath(token): RoutePath<Uuid>,
+) -> ApiResult<Json<fmp4::Fmp4Manifest>> {
+    let (_, index, _) = session_fmp4(&app, token).await?;
+    Ok(Json(index.manifest().clone()))
+}
+
+async fn fmp4_init(
+    State(app): State<App>,
+    RoutePath(token): RoutePath<Uuid>,
+) -> ApiResult<Response> {
+    let (_, index, _) = session_fmp4(&app, token).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "video/mp4"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from(index.init_segment().to_vec()),
+    )
+        .into_response())
+}
+
+async fn fmp4_segment(
+    State(app): State<App>,
+    RoutePath((token, index_no)): RoutePath<(Uuid, usize)>,
+) -> ApiResult<Response> {
+    let (media, index, cancel) = session_fmp4(&app, token).await?;
+    let _permit = app.readers.acquire().await.map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "视频缓冲繁忙，请重试".to_owned(),
+        )
+    })?;
+    let bytes = index
+        .render_segment(index_no, &media, cancel)
+        .await
+        .map_err(ApiError::upstream)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "video/mp4"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from(bytes),
+    )
+        .into_response())
 }

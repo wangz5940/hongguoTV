@@ -1,16 +1,127 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
-use hongguo_playback::{range::ByteRange, source::RemoteMp4};
+use hongguo_playback::{
+    range::ByteRange,
+    source::{RemoteMp4, SelectedSource},
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
+const LOCAL_STREAM_CHUNK: usize = 64 * 1024;
+
+pub(crate) struct CachedFile {
+    path: PathBuf,
+    size: u64,
+}
+
+impl CachedFile {
+    pub(crate) fn new(path: PathBuf, size: u64) -> Self {
+        Self { path, size }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl Drop for CachedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum MediaSource {
+    Remote(Arc<RemoteMp4>),
+    Cached(Arc<CachedFile>),
+}
+
+impl MediaSource {
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Self::Remote(remote) => remote.size(),
+            Self::Cached(file) => file.size(),
+        }
+    }
+
+    pub(crate) fn is_cached(&self) -> bool {
+        matches!(self, Self::Cached(_))
+    }
+
+    pub(crate) fn can_recover(&self, source: &SelectedSource) -> bool {
+        match self {
+            Self::Remote(remote) => remote.can_recover(source),
+            Self::Cached(_) => source.backup_url.is_some(),
+        }
+    }
+
+    pub(crate) async fn read_decrypted_range(
+        &self,
+        start: u64,
+        end: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        ensure!(end >= start, "字节范围无效");
+        let expected = usize::try_from(end - start + 1).context("字节范围过大")?;
+        match self {
+            Self::Remote(media) => {
+                let mut response = cancel
+                    .run_until_cancelled(media.read_range(ByteRange { start, end }))
+                    .await
+                    .context("播放会话已关闭")??;
+                let mut raw = Vec::with_capacity(expected);
+                while raw.len() < expected {
+                    let chunk = tokio::select! {
+                        _ = cancel.cancelled() => bail!("播放会话已关闭"),
+                        chunk = response.chunk() => chunk?,
+                    };
+                    match chunk {
+                        Some(bytes) => {
+                            let need = expected - raw.len();
+                            raw.extend_from_slice(&bytes[..bytes.len().min(need)]);
+                        }
+                        None => bail!("视频流读取提前结束"),
+                    }
+                }
+                media.decode_chunk(start, &raw)
+            }
+            Self::Cached(cached) => {
+                if cancel.is_cancelled() {
+                    bail!("播放会话已关闭");
+                }
+                let mut file = tokio::fs::File::open(cached.path())
+                    .await
+                    .context("本地缓存视频读取失败")?;
+                file.seek(io::SeekFrom::Start(start))
+                    .await
+                    .context("本地缓存视频定位失败")?;
+                let mut out = vec![0u8; expected];
+                tokio::select! {
+                    _ = cancel.cancelled() => bail!("播放会话已关闭"),
+                    res = file.read_exact(&mut out) => {
+                        res.context("本地缓存视频读取不完整")?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 pub(crate) async fn serve(
-    media: &std::sync::Arc<RemoteMp4>,
+    media: &MediaSource,
     method: Method,
     headers: HeaderMap,
     cancellation: CancellationToken,
@@ -57,38 +168,82 @@ pub(crate) async fn serve(
         return Ok(builder.body(Body::empty())?);
     }
 
-    let mut response = cancellation
-        .run_until_cancelled(media.read_range(range))
-        .await
-        .context("播放会话已关闭")??;
-    let media = media.clone();
-    let body = Body::from_stream(async_stream::stream! {
-        let _permit = permit;
-        let mut remaining = range.length();
-        while remaining > 0 {
-            let result = tokio::select! {
-                _ = cancellation.cancelled() => break,
-                result = response.chunk() => result
-            };
-            match result {
-                Ok(Some(chunk)) if chunk.len() as u64 <= remaining => {
-                    let start = range.end + 1 - remaining;
-                    match media.decode_chunk(start, &chunk) {
-                        Ok(bytes) => {
-                            remaining -= bytes.len() as u64;
-                            yield Ok::<_, io::Error>(bytes);
+    match media {
+        MediaSource::Remote(remote) => {
+            let mut response = cancellation
+                .run_until_cancelled(remote.read_range(range))
+                .await
+                .context("播放会话已关闭")??;
+            let remote = remote.clone();
+            let body = Body::from_stream(async_stream::stream! {
+                let _permit = permit;
+                let mut remaining = range.length();
+                while remaining > 0 {
+                    let result = tokio::select! {
+                        _ = cancellation.cancelled() => break,
+                        result = response.chunk() => result
+                    };
+                    match result {
+                        Ok(Some(chunk)) if chunk.len() as u64 <= remaining => {
+                            let start = range.end + 1 - remaining;
+                            match remote.decode_chunk(start, &chunk) {
+                                Ok(bytes) => {
+                                    remaining -= bytes.len() as u64;
+                                    yield Ok::<_, io::Error>(bytes);
+                                }
+                                Err(_) => { yield Err(io::Error::other("视频分段解密失败")); break; }
+                            }
                         }
-                        Err(_) => { yield Err(io::Error::other("视频分段解密失败")); break; }
+                        _ => {
+                            yield Err(io::Error::other("视频流读取中断"));
+                            break;
+                        }
                     }
                 }
-                _ => {
-                    yield Err(io::Error::other("视频流读取中断"));
-                    break;
-                }
-            }
+            });
+            Ok(builder.body(body)?)
         }
-    });
-    Ok(builder.body(body)?)
+        MediaSource::Cached(cached) => {
+            let cached = cached.clone();
+            let mut file = tokio::fs::File::open(cached.path())
+                .await
+                .context("本地缓存视频打开失败")?;
+            file.seek(io::SeekFrom::Start(range.start))
+                .await
+                .context("本地缓存视频定位失败")?;
+            let body = Body::from_stream(async_stream::stream! {
+                // Keep CachedFile alive until the File handle closes before Drop deletes it.
+                let _guard = cached;
+                let _permit = permit;
+                let mut file = file;
+                let mut remaining = range.length();
+                let mut buf = vec![0u8; LOCAL_STREAM_CHUNK];
+                while remaining > 0 {
+                    let want = (remaining as usize).min(buf.len());
+                    let read = tokio::select! {
+                        _ = cancellation.cancelled() => break,
+                        res = file.read(&mut buf[..want]) => res
+                    };
+                    match read {
+                        Ok(0) => {
+                            yield Err(io::Error::other("本地缓存视频读取提前结束"));
+                            break;
+                        }
+                        Ok(n) => {
+                            remaining -= n as u64;
+                            yield Ok::<_, io::Error>(buf[..n].to_vec());
+                        }
+                        Err(err) => {
+                            yield Err(err);
+                            break;
+                        }
+                    }
+                }
+                drop(file);
+            });
+            Ok(builder.body(body)?)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -126,8 +281,10 @@ mod tests {
         let task = tokio::spawn(async move {
             axum::serve(listener, source).await.unwrap();
         });
-        let media = std::sync::Arc::new(RemoteMp4::open(Client::new(), url, None).await.unwrap());
-        let readers = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let media = MediaSource::Remote(Arc::new(
+            RemoteMp4::open(Client::new(), url, None).await.unwrap(),
+        ));
+        let readers = Arc::new(tokio::sync::Semaphore::new(1));
         let mut headers = HeaderMap::new();
         headers.insert(header::RANGE, "bytes=-4".parse().unwrap());
         let response = serve(
@@ -167,10 +324,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serves_ranges_and_head_from_cached_file_and_deletes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.mp4");
+        let mut fixture = [0u8; 64];
+        fixture[4..8].copy_from_slice(b"ftyp");
+        fixture[60..].copy_from_slice(b"tail");
+        std::fs::write(&path, fixture).unwrap();
+
+        let media = MediaSource::Cached(Arc::new(CachedFile::new(path.clone(), 64)));
+        let readers = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=60-63".parse().unwrap());
+        let response = serve(
+            &media,
+            Method::GET,
+            headers,
+            CancellationToken::new(),
+            readers.clone().acquire_owned().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap(),
+            b"tail"[..]
+        );
+        assert_eq!(
+            media
+                .read_decrypted_range(4, 7, &CancellationToken::new())
+                .await
+                .unwrap(),
+            b"ftyp"
+        );
+        assert!(path.exists());
+        drop(media);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn recovers_by_opening_an_independent_file_after_a_read_fails() {
         use axum::response::IntoResponse;
         use std::sync::atomic::{AtomicBool, Ordering};
-        let broken = std::sync::Arc::new(AtomicBool::new(false));
+        let broken = Arc::new(AtomicBool::new(false));
         let flag = broken.clone();
         let primary = move |headers: HeaderMap| {
             let failed = flag.load(Ordering::SeqCst);
@@ -253,10 +451,7 @@ mod tests {
 
     #[tokio::test]
     async fn opens_authorized_backup_and_keeps_all_reads_on_that_file() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let attempts = Arc::new(AtomicUsize::new(0));
         let observed = attempts.clone();
         let mut fixture = [0; 64];

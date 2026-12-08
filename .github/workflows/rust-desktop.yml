@@ -41,7 +41,8 @@ jobs:
       - run: cargo +stable clippy --locked --no-default-features --all-targets -- -D warnings
       - run: cargo +stable test --locked --no-default-features
       - run: node --input-type=module --check < ui/app.js
-      - run: node --test tests/danmaku.test.mjs
+      - run: node --input-type=module --check < ui/mse.js
+      - run: node --test tests/danmaku.test.mjs tests/mse.test.mjs
       - run: node --input-type=module --check < ui/settings.js
 
   package:

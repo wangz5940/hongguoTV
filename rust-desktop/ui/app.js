@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { attachDanmaku, danmakuOptions } from "./danmaku.js";
 import { discoveryPage, discoveryState } from "./discovery.js";
+import { attachHighSpeedMse, shouldUseHighSpeedMse } from "./mse.js";
 import { frameOptions, settingsPage, speedSteps } from "./settings.js";
 
 const shell = document.querySelector("#shell");
@@ -1109,6 +1110,9 @@ function stopPlayback() {
   const session = state.playing;
   state.playing = null;
   if (session) {
+    discardNextPreload(session);
+    session.mse?.destroy();
+    session.mse = null;
     session.danmaku?.destroy();
     session.recovery?.abort();
     session.seasonRequest?.abort();
@@ -1120,6 +1124,173 @@ function stopPlayback() {
     state.stopping = session.queue.then(() => release(session.token));
   }
   return state.stopping;
+}
+
+function activateHighSpeedMse(session, startSeconds, autoplay) {
+  if (state.playing !== session || session.mse || session.mseFailed) return false;
+  const { video, view } = session;
+  const target = Number.isFinite(startSeconds) ? Math.max(0, startSeconds) : 0;
+  session.mseSwitching = true;
+  if (!video.paused) video.pause();
+  const handle = attachHighSpeedMse(video, session.token, {
+    startTime: target,
+    onReady: () => {
+      if (state.playing !== session || session.mse !== handle) return;
+      session.mseSwitching = false;
+      video.volume = view.volume;
+      video.muted = view.muted;
+      video.defaultPlaybackRate = view.rate;
+      video.playbackRate = view.rate;
+      syncControls(view, video);
+      if (autoplay && session.wantsPlayback && !view.sleepStopped) {
+        video.play().catch(error => {
+          if (error?.name === "AbortError" && state.playing === session && session.wantsPlayback && !view.sleepStopped) {
+            setTimeout(() => {
+              if (state.playing === session && session.wantsPlayback && !view.sleepStopped && video.paused) {
+                video.play().catch(() => { session.wantsPlayback = false; });
+              }
+            }, 120);
+          } else {
+            session.wantsPlayback = false;
+          }
+        });
+      }
+    },
+    onError: () => {
+      if (state.playing !== session || session.mse !== handle) return;
+      session.mse = null;
+      session.mseFailed = true;
+      session.mseSwitching = false;
+      video.src = `media/${session.token}`;
+      const restore = () => {
+        if (state.playing !== session) return;
+        if (target > 0 && Number.isFinite(video.duration)) {
+          video.currentTime = Math.min(target, Math.max(0, video.duration - 1));
+        }
+        video.defaultPlaybackRate = view.rate;
+        video.playbackRate = view.rate;
+        if (autoplay && session.wantsPlayback && !view.sleepStopped) {
+          video.play().catch(() => { session.wantsPlayback = false; });
+        }
+      };
+      video.addEventListener("loadedmetadata", restore, { once: true });
+    },
+  });
+  session.mse = handle;
+  return true;
+}
+
+function discardPrepared(prepared) {
+  if (!prepared) return;
+  prepared.mse?.destroy();
+  if (prepared.candidate) {
+    prepared.candidate.pause();
+    prepared.candidate.removeAttribute("src");
+    prepared.candidate.load();
+    prepared.candidate.remove();
+  }
+  if (prepared.playback?.token) release(prepared.playback.token);
+}
+
+function discardNextPreload(session) {
+  const preload = session?.nextPreload;
+  if (!preload) return;
+  session.nextPreload = null;
+  preload.controller.abort();
+  discardPrepared(preload.prepared);
+  preload.prepared = null;
+}
+
+function maybePrepareNextEpisode(session) {
+  const { view, video, playback } = session;
+  if (state.playing !== session || session.nextPreload || view.feed || view.sleepStopped ||
+      !state.preferences.auto_next || !Number.isFinite(video.duration) || video.duration <= 0) {
+    return;
+  }
+  const remaining = video.duration - video.currentTime;
+  const threshold = Math.max(12, view.rate * 5);
+  if (remaining > threshold && video.currentTime / video.duration < 0.78) return;
+  const next = view.detail.episodes[view.index + 1];
+  const sameScope = next?.full === (playback.scope === "full");
+  if (!next?.available || !sameScope) return;
+
+  const controller = new AbortController();
+  const preload = { episodeId: next.id, controller, prepared: null };
+  session.nextPreload = preload;
+  (async () => {
+    let nextPlayback = null;
+    let candidate = null;
+    let mseHandle = null;
+    try {
+      nextPlayback = await post("api/play", {
+        series: view.detail.series.id,
+        episode: next.id,
+        scope: next.full ? "full" : "preview",
+      }, { signal: controller.signal });
+      if (controller.signal.aborted || state.playing !== session || session.nextPreload !== preload) return;
+      candidate = node("video");
+      candidate.preload = "auto";
+      candidate.hidden = true;
+      candidate.playsInline = true;
+      candidate.volume = view.volume;
+      candidate.muted = view.muted;
+      candidate.defaultPlaybackRate = view.rate;
+      candidate.playbackRate = view.rate;
+      view.stage.append(candidate);
+
+      let mseFailed = false;
+      if (shouldUseHighSpeedMse(view.rate)) {
+        try {
+          await new Promise((resolve, reject) => {
+            const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            mseHandle = attachHighSpeedMse(candidate, nextPlayback.token, {
+              startTime: 0,
+              onReady: () => {
+                controller.signal.removeEventListener("abort", onAbort);
+                resolve();
+              },
+              onError: error => {
+                controller.signal.removeEventListener("abort", onAbort);
+                reject(error);
+              },
+            });
+          });
+        } catch (error) {
+          mseHandle?.destroy();
+          mseHandle = null;
+          if (controller.signal.aborted || state.playing !== session) return;
+          mseFailed = true;
+          await prepareVideo(candidate, "media/" + nextPlayback.token, controller.signal);
+        }
+      } else {
+        await prepareVideo(candidate, "media/" + nextPlayback.token, controller.signal);
+      }
+      if (controller.signal.aborted || state.playing !== session || session.nextPreload !== preload) return;
+      preload.prepared = {
+        playback: nextPlayback,
+        candidate,
+        mse: mseHandle,
+        mseFailed,
+        autoplay: true,
+        seamless: true,
+      };
+      nextPlayback = null;
+      candidate = null;
+      mseHandle = null;
+    } catch {
+      // Best-effort pre-warm; normal openPlayer handles fallback if not ready.
+    } finally {
+      mseHandle?.destroy();
+      if (candidate) {
+        candidate.pause();
+        candidate.removeAttribute("src");
+        candidate.load();
+        candidate.remove();
+      }
+      if (nextPlayback) release(nextPlayback.token);
+    }
+  })();
 }
 
 function leavePlayer() {
@@ -1523,10 +1694,16 @@ function createPlayer(detail, feed) {
   speed.value = preferences.speed;
   playerPreference(view, speed, "speed", value => {
     view.rate = value / 100;
-    const video = state.playing?.video;
+    const session = state.playing;
+    const video = session?.video;
     if (video) {
       video.defaultPlaybackRate = view.rate;
       video.playbackRate = view.rate;
+      if (shouldUseHighSpeedMse(view.rate) && !session.mse && !session.mseFailed) {
+        const resumeAt = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+        const shouldPlay = session.wantsPlayback && !video.ended;
+        activateHighSpeedMse(session, resumeAt, shouldPlay);
+      }
     }
   });
   const mute = playbackButton("静音", "sound", () => {
@@ -1895,13 +2072,15 @@ async function openPlayer(episode, position = 0, prepared, feed) {
   }
   const controller = new AbortController();
   state.prepare = controller;
-  const loading = node("p", "watch-message", "正在准备播放…");
-  loading.setAttribute("role", "status");
-  view.stage.replaceChildren(loading);
+  const loading = prepared?.candidate ? null : node("p", "watch-message", "正在准备播放…");
+  if (loading) {
+    loading.setAttribute("role", "status");
+    view.stage.replaceChildren(loading);
+  }
   try {
     await stopped;
     if (controller.signal.aborted) {
-      if (prepared) release(prepared.playback.token);
+      discardPrepared(prepared);
       return;
     }
     // Read the reply even after navigating away so the abandoned media session can be released.
@@ -1923,27 +2102,30 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     video.setAttribute("aria-label", `${label}视频`);
     const autoplay = prepared?.autoplay ?? (view.feed ? state.preferences.feed_autoplay : true);
     const session = { video, playback, token: playback.token, view, sequence: 0, savedAt: 0, queue: Promise.resolve(),
-      wantsPlayback: !view.sleepStopped && autoplay, watched: false, playedMs: 0 };
+      wantsPlayback: !view.sleepStopped && autoplay, watched: false, playedMs: 0,
+      mse: prepared?.mse || null, mseFailed: Boolean(prepared?.mseFailed), nextPreload: null };
     watchStalls(session, episode);
     state.playing = session;
     video.addEventListener("click", toggleVideo);
     const loaded = () => {
       if (state.playing !== session) return;
-      if (position > 0 && Number.isFinite(video.duration)) {
+      if (!session.mse && position > 0 && Number.isFinite(video.duration)) {
         video.currentTime = Math.min(position / 1000, Math.max(0, video.duration - 1));
       }
       syncControls(view, video);
     };
     if (video.readyState >= 1) loaded();
     else video.addEventListener("loadedmetadata", loaded, { once: true });
-    if (video.readyState >= 2) loading.remove();
-    else video.addEventListener("loadeddata", () => loading.remove(), { once: true });
+    if (loading) {
+      if (video.readyState >= 2) loading.remove();
+      else video.addEventListener("loadeddata", () => loading.remove(), { once: true });
+    }
     for (const event of ["play", "pause", "seeked", "timeupdate", "durationchange"]) {
       video.addEventListener(event, () => {
         if (state.playing !== session) return;
         syncControls(view, video);
         if (event === "play" || event === "pause") {
-          if (!video.error) session.wantsPlayback = event === "play";
+          if (!video.error && !session.mseSwitching) session.wantsPlayback = event === "play";
           showControls();
         }
         if (event === "seeked") session.lastClock = video.currentTime * 1000;
@@ -1956,6 +2138,7 @@ async function openPlayer(episode, position = 0, prepared, feed) {
             session.watched = session.playedMs >= 500;
           }
           offerNextSeason(session);
+          maybePrepareNextEpisode(session);
         }
         if (!video.ended && (event === "pause" || event === "seeked" ||
             event === "timeupdate" && performance.now() - session.savedAt > 4000)) {
@@ -1975,14 +2158,28 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       const next = detail.episodes[view.index + 1];
       const sameScope = next?.full === (playback.scope === "full");
       if (view.sleepStopped || !state.preferences.auto_next || !view.panel.hidden || !view.more.hidden || !view.comments.hidden) return;
-      if (next?.available && sameScope) openPlayer(next);
+      if (next?.available && sameScope) {
+        let ready = null;
+        if (session.nextPreload?.episodeId === next.id && session.nextPreload.prepared) {
+          ready = session.nextPreload.prepared;
+          session.nextPreload.prepared = null;
+          session.nextPreload = null;
+        }
+        openPlayer(next, 0, ready);
+      }
       else if (!next && state.preferences.season_autoplay) {
         offerNextSeason(session);
         continueSeason(session);
       }
     });
-    video.addEventListener("error", () => recoverVideo(session, episode));
-    view.stage.prepend(video);
+    video.addEventListener("error", () => { if (!session.mseSwitching) recoverVideo(session, episode); });
+    if (video.parentElement === view.stage) {
+      for (const child of [...view.stage.children]) {
+        if (child !== video) child.remove();
+      }
+    } else {
+      view.stage.prepend(video);
+    }
     session.danmaku = attachDanmaku(view.stage, video, (start, duration, cursor, signal) => {
       const params = new URLSearchParams({ start, duration });
       if (cursor) params.set("cursor", cursor);
@@ -1996,12 +2193,23 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       const mode = playback.scope === "full" ? "正片" : "公开试看";
       const quality = playback.quality > 0 ? `${playback.quality}P` : "自动";
       const recovery = playback.compatible ? " · 兼容源" : prepared?.recovered ? " · 备用源" : "";
-      view.episodeLabel.textContent = `${label}${mode} · ${source}${quality}${recovery}`;
+      const cachedTag = playback.cached ? " · 已缓存" : "";
+      view.episodeLabel.textContent = `${label}${mode} · ${source}${quality}${recovery}${cachedTag}`;
     }
     qualityOptions(view, playback);
-    if (!prepared?.candidate) video.src = `media/${playback.token}`;
-    syncControls(view, video);
-    if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; });
+    if (session.mse) {
+      video.defaultPlaybackRate = view.rate;
+      video.playbackRate = view.rate;
+      syncControls(view, video);
+      if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; });
+    } else if (shouldUseHighSpeedMse(view.rate) && !session.mseFailed) {
+      activateHighSpeedMse(session, position / 1000, session.wantsPlayback);
+      syncControls(view, video);
+    } else {
+      if (!prepared?.candidate) video.src = `media/${playback.token}`;
+      syncControls(view, video);
+      if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; });
+    }
   } catch (error) {
     if (controller.signal.aborted) return;
     view.stage.replaceChildren(status(error.message, error.status === 404 ? null : () => openPlayer(episode, position), "watch-status"));
