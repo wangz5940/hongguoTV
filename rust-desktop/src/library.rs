@@ -113,7 +113,7 @@ impl Preferences {
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(DEFAULT_QUALITIES.contains(&self.quality), "默认清晰度无效");
         ensure!(
-            [75, 100, 125, 150, 175, 200, 300].contains(&self.speed),
+            [75, 100, 125, 150, 175, 200, 250, 300].contains(&self.speed),
             "播放倍速无效"
         );
         ensure!(
@@ -450,5 +450,14 @@ mod tests {
         assert_eq!(store.read().unwrap().favorites[0].id, "1");
         store.set_favorite("1", None).unwrap();
         assert!(store.read().unwrap().favorites.is_empty());
+    }
+
+    #[test]
+    fn accepts_2_5x_playback_speed() {
+        let preferences = Preferences {
+            speed: 250,
+            ..Preferences::default()
+        };
+        preferences.validate().unwrap();
     }
 }

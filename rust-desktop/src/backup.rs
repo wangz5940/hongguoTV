@@ -425,4 +425,19 @@ mod tests {
         fixture["later"] = json!([fixture["later"][0].clone(), fixture["later"][0].clone()]);
         assert!(decode(&serde_json::to_vec(&fixture).unwrap()).is_err());
     }
+
+    #[test]
+    fn round_trips_2_5x_speed_in_backup_settings() {
+        let mut fixture = tv_backup();
+        fixture["settings"]["speed"] = json!(2.5);
+        let imported = decode(&serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let preferences = imported.playback_preferences().unwrap();
+        assert_eq!(preferences.speed, 250);
+
+        let mut library = Library::default();
+        library.preferences.speed = 250;
+        let serialized: serde_json::Value =
+            serde_json::from_slice(&encode(&library).unwrap()).unwrap();
+        assert_eq!(serialized["settings"]["speed"], json!(2.5));
+    }
 }

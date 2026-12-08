@@ -1,7 +1,7 @@
 import { danmakuOptions } from "./danmaku.js";
 
 // SPDX-License-Identifier: GPL-3.0-only
-export const speedSteps = [75, 100, 125, 150, 175, 200, 300];
+export const speedSteps = [75, 100, 125, 150, 175, 200, 250, 300];
 export const frameOptions = [["fit", "完整画面"], ["crop", "等比铺满"], ["stretch", "拉伸铺满"]];
 
 export function settingsPage(signal, ui) {

@@ -51,20 +51,25 @@ fn run() -> Result<()> {
         .enable_all()
         .build()
         .context("无法启动异步运行时")?;
-    let server = runtime.block_on(server::start(&library::data_directory()?))?;
+    let data_dir = library::data_directory()?;
+    let server = runtime.block_on(server::start(&data_dir))?;
     if serve {
         println!("{}", server.url);
         runtime
             .block_on(tokio::signal::ctrl_c())
             .context("等待退出信号失败")?;
     } else {
-        desktop(runtime, server)?;
+        desktop(runtime, server, data_dir)?;
     }
     Ok(())
 }
 
 #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos")))]
-fn desktop(runtime: tokio::runtime::Runtime, server: server::RunningServer) -> Result<()> {
+fn desktop(
+    runtime: tokio::runtime::Runtime,
+    server: server::RunningServer,
+    data_dir: std::path::PathBuf,
+) -> Result<()> {
     use tao::{
         dpi::LogicalSize,
         event::{Event, WindowEvent},
@@ -88,7 +93,24 @@ fn desktop(runtime: tokio::runtime::Runtime, server: server::RunningServer) -> R
         .unwrap_or(&server.url)
         .to_owned();
     let downloads = scope.clone();
-    let webview = WebViewBuilder::new()
+    #[cfg(target_os = "windows")]
+    let mut web_context = {
+        let webview_dir = data_dir.join("WebView2");
+        std::fs::create_dir_all(&webview_dir).context("无法创建 WebView2 数据目录")?;
+        wry::WebContext::new(Some(webview_dir))
+    };
+    #[cfg(target_os = "windows")]
+    let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+    #[cfg(not(target_os = "windows"))]
+    let builder = {
+        let _ = &data_dir;
+        WebViewBuilder::new()
+    };
+    #[cfg(target_os = "windows")]
+    let webview_error = "无法启动系统 WebView2，请确认已安装 Microsoft Edge WebView2 运行时";
+    #[cfg(not(target_os = "windows"))]
+    let webview_error = "无法启动系统 WebView";
+    let webview = builder
         .with_background_color((17, 19, 23, 255))
         .with_url(&server.url)
         .with_navigation_handler(move |url| url.starts_with(&scope))
@@ -102,8 +124,11 @@ fn desktop(runtime: tokio::runtime::Runtime, server: server::RunningServer) -> R
             NewWindowResponse::Deny
         })
         .build(&window)
-        .context("无法启动系统 WebView")?;
+        .context(webview_error)?;
     event_loop.run(move |event, _, flow| {
+        #[cfg(target_os = "windows")]
+        let _keep_alive = (&runtime, &server, &window, &webview, &web_context);
+        #[cfg(not(target_os = "windows"))]
         let _keep_alive = (&runtime, &server, &window, &webview);
         *flow = ControlFlow::Wait;
         if let Event::WindowEvent {
@@ -132,6 +157,10 @@ fn open_external(url: &str) {
 }
 
 #[cfg(not(all(feature = "desktop", any(target_os = "windows", target_os = "macos"))))]
-fn desktop(_runtime: tokio::runtime::Runtime, _server: server::RunningServer) -> Result<()> {
+fn desktop(
+    _runtime: tokio::runtime::Runtime,
+    _server: server::RunningServer,
+    _data_dir: std::path::PathBuf,
+) -> Result<()> {
     anyhow::bail!("当前构建仅支持 --serve，桌面窗口需要 macOS 或 Windows")
 }
