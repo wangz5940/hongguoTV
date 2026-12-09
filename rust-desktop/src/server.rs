@@ -1287,12 +1287,15 @@ async fn play(
             PlaybackScope::Full => match app.sources.for_episode(&selection.series, &episode.id) {
                 Some(ladder) => (ladder.clone(), false),
                 None => {
-                    let ladder = if selection.prefer_avc {
-                        app.registered.ladder_prefer_avc(&episode.id).await
-                    } else {
-                        app.registered.ladder(&episode.id).await
-                    }
-                    .map_err(|error| ApiError::upstream(error.into()))?;
+                    let preferred_qualities = match selection.quality {
+                        Some(quality) if quality != maximum => vec![quality, maximum],
+                        _ => vec![maximum],
+                    };
+                    let ladder = app
+                        .registered
+                        .ladder_for(&episode.id, &preferred_qualities, selection.prefer_avc)
+                        .await
+                        .map_err(|error| ApiError::upstream(error.into()))?;
                     (ladder, true)
                 }
             },
@@ -1459,10 +1462,13 @@ async fn recover(
     let decoder = choice.is_some_and(|choice| choice.decoder);
     let requested_quality = source.quality;
     if decoder && compatible_source.is_none() && registered_source && !source_is_avc {
+        let preferred = [requested_quality];
         let ladder = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ApiError::gone()),
-            result = app.registered.ladder_prefer_avc(&episode) => result.ok(),
+            result = app
+                .registered
+                .ladder_for(&episode, &preferred, true) => result.ok(),
         };
         if let Some(ladder) = ladder
             && let Some(candidate) = ladder
@@ -1570,11 +1576,9 @@ async fn resolve_fresh_recovery(
 ) -> Result<(RemoteMp4, SelectedSource, bool)> {
     let ladder = match scope {
         PlaybackScope::Full if registered_source => {
-            if prefer_avc {
-                app.registered.ladder_prefer_avc(episode).await?
-            } else {
-                app.registered.ladder(episode).await?
-            }
+            app.registered
+                .ladder_for(episode, &[quality], prefer_avc)
+                .await?
         }
         PlaybackScope::Preview => {
             app.account_site()

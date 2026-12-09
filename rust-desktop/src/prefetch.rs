@@ -31,8 +31,8 @@ use crate::media::CachedFile;
 
 pub(crate) const PREFETCH_AHEAD: usize = 10;
 const MAX_CACHED_EPISODES: usize = 12;
-const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_ENTRY_BYTES: u64 = 80 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ENTRY_BYTES: u64 = 120 * 1024 * 1024;
 const INITIAL_DELAY: Duration = Duration::from_millis(800);
 const BETWEEN_EPISODES_DELAY: Duration = Duration::from_millis(400);
 
@@ -310,19 +310,16 @@ impl PrefetchManager {
             PlaybackScope::Full => match ctx.sources.for_episode(&key.series_id, &key.episode_id) {
                 Some(ladder) => (ladder.clone(), false),
                 None => {
-                    let ladder = if ctx.prefer_avc {
-                        cancel
-                            .run_until_cancelled(ctx.registered.ladder_prefer_avc(&key.episode_id))
-                            .await
-                            .context("预缓存已取消")?
-                            .map_err(anyhow::Error::from)?
-                    } else {
-                        cancel
-                            .run_until_cancelled(ctx.registered.ladder(&key.episode_id))
-                            .await
-                            .context("预缓存已取消")?
-                            .map_err(anyhow::Error::from)?
-                    };
+                    let preferred = [ctx.maximum_quality];
+                    let ladder = cancel
+                        .run_until_cancelled(ctx.registered.ladder_for(
+                            &key.episode_id,
+                            &preferred,
+                            ctx.prefer_avc,
+                        ))
+                        .await
+                        .context("预缓存已取消")?
+                        .map_err(anyhow::Error::from)?;
                     (ladder, true)
                 }
             },

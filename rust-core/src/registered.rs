@@ -38,6 +38,7 @@ const ALTERNATE_MOBILE_MODEL: &str =
     "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_model/v1/";
 const UA: &str = "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
 const LIMIT: usize = 2 * 1024 * 1024;
+const PREFERRED_QUALITY_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Failures while obtaining a registered playback model, before opening the media.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,26 +159,33 @@ impl RegisteredSource {
     }
 
     pub async fn ladder(&self, episode: &str) -> Result<Ladder, PlaybackError> {
-        self.ladder_with_codec(episode, false).await
+        self.ladder_for(episode, &[], false).await
     }
 
     /// Resolve a playback ladder while actively requesting an H.264/AVC rendition via the
     /// compatible fallback endpoint when the primary response only contains HEVC variants.
     pub async fn ladder_prefer_avc(&self, episode: &str) -> Result<Ladder, PlaybackError> {
-        self.ladder_with_codec(episode, true).await
+        self.ladder_for(episode, &[], true).await
     }
 
-    async fn ladder_with_codec(
+    /// Resolve a playback ladder and, when any requested quality (such as 1080p) is missing
+    /// from the single-episode mobile endpoint, opportunistically query `video_tab` within a
+    /// short timeout to merge higher or additional renditions without failing playback.
+    pub async fn ladder_for(
         &self,
         episode: &str,
+        preferred_qualities: &[u16],
         prefer_avc: bool,
     ) -> Result<Ladder, PlaybackError> {
         if !valid_id(episode) {
             return Err(PlaybackError::InvalidEpisode);
         }
-        tokio::time::timeout(Duration::from_secs(12), self.resolve(episode, prefer_avc))
-            .await
-            .map_err(|_| PlaybackError::Timeout)?
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            self.resolve(episode, preferred_qualities, prefer_avc),
+        )
+        .await
+        .map_err(|_| PlaybackError::Timeout)?
     }
     pub(crate) async fn identity(&self) -> Result<Arc<Device>, PlaybackError> {
         let mut state = self.session.lock().await;
@@ -236,15 +244,39 @@ impl RegisteredSource {
         device.cookie = cookie;
         Ok(device)
     }
-    async fn resolve(&self, episode: &str, prefer_avc: bool) -> Result<Ladder, PlaybackError> {
+    async fn resolve(
+        &self,
+        episode: &str,
+        preferred_qualities: &[u16],
+        prefer_avc: bool,
+    ) -> Result<Ladder, PlaybackError> {
         let device = self.identity().await?;
         let result = if let Some(url) = &self.mobile_url {
             match self
                 .fetch_mobile(url.clone(), episode, &device, prefer_avc)
                 .await
             {
+                Ok(mut parsed) => {
+                    if preferred_qualities
+                        .iter()
+                        .any(|&quality| !parsed.has_quality(quality, prefer_avc))
+                    {
+                        self.add_preferred_quality(
+                            &mut parsed,
+                            episode,
+                            &device,
+                            preferred_qualities,
+                            prefer_avc,
+                        )
+                        .await;
+                    }
+                    Ok(parsed)
+                }
                 Err(PlaybackError::EmptyResponse) => {
-                    match self.fetch_tab(episode, &device, prefer_avc).await {
+                    match self
+                        .fetch_tab(episode, &device, preferred_qualities, prefer_avc)
+                        .await
+                    {
                         Err(PlaybackError::Model(ModelError::NoPlayableSource)) => {
                             self.fetch_mobile(
                                 self.alternate_mobile_url.clone(),
@@ -317,13 +349,36 @@ impl RegisteredSource {
             .map_err(PlaybackError::from_request)?;
         let bytes = response_bytes(response).await?;
         let model = PlaybackModel::single_model(&bytes, episode)?;
-        self.resolve_model(&model, prefer_avc, &["1", "3"]).await
+        self.resolve_model(&model, &[], prefer_avc, &["1", "3"])
+            .await
+    }
+
+    async fn add_preferred_quality(
+        &self,
+        parsed: &mut PlaybackModel,
+        episode: &str,
+        device: &Device,
+        preferred_qualities: &[u16],
+        prefer_avc: bool,
+    ) {
+        // The single-episode mobile POST often returns only 720p while `video_tab` GET
+        // provides 1080p (and full multi-tier AVC via its fallback_api). This lookup is
+        // best-effort and must never turn a playable response into an error.
+        if let Ok(Ok(tab)) = tokio::time::timeout(
+            PREFERRED_QUALITY_TIMEOUT,
+            self.fetch_tab(episode, device, preferred_qualities, prefer_avc),
+        )
+        .await
+        {
+            parsed.extend(tab);
+        }
     }
 
     async fn fetch_tab(
         &self,
         episode: &str,
         device: &Device,
+        preferred_qualities: &[u16],
         prefer_avc: bool,
     ) -> Result<PlaybackModel, PlaybackError> {
         let mut values = mobile_query(device);
@@ -359,7 +414,8 @@ impl RegisteredSource {
         let response = request.send().await.map_err(PlaybackError::from_request)?;
         let bytes = response_bytes(response).await?;
         let model = PlaybackModel::tab_model(&bytes, episode)?;
-        self.resolve_model(&model, prefer_avc, &[]).await
+        self.resolve_model(&model, preferred_qualities, prefer_avc, &[])
+            .await
     }
 
     async fn fetch(
@@ -392,19 +448,24 @@ impl RegisteredSource {
             .map_err(PlaybackError::from_request)?;
         let bytes = response_bytes(response).await?;
         let model = PlaybackModel::single_model(&bytes, episode)?;
-        self.resolve_model(&model, prefer_avc, &[]).await
+        self.resolve_model(&model, &[], prefer_avc, &[]).await
     }
 
     async fn resolve_model(
         &self,
         model: &Value,
+        preferred_qualities: &[u16],
         prefer_avc: bool,
         fallback_codecs: &[&str],
     ) -> Result<PlaybackModel, PlaybackError> {
         match PlaybackModel::from_value(model) {
             Ok(mut parsed) => {
-                if prefer_avc
-                    && !parsed.has_avc()
+                let missing_avc = prefer_avc
+                    && (!parsed.has_avc()
+                        || preferred_qualities
+                            .iter()
+                            .any(|&quality| !parsed.has_quality(quality, true)));
+                if missing_avc
                     && let Some(url) = fallback_url(model)
                     && let Ok(Ok(avc)) = tokio::time::timeout(
                         Duration::from_secs(4),
@@ -1267,5 +1328,72 @@ mod tests {
         let chosen = ladder.clone().select_with_codec(1080, None, true).unwrap();
         assert_eq!(chosen.url.path(), "/avc.mp4");
         assert!(ladder.is_avc(&chosen));
+    }
+
+    #[tokio::test]
+    async fn ladder_for_upgrades_720p_mobile_response_with_1080p_from_tab() {
+        let mobile_720 = r#"{"code":0,"data":{"video_id":"123","video_model":{"video_list":[{"quality_desc":"720p","codec_type":"bytevc1","vwidth":720,"vheight":1280,"main_url":"https://media.example/720.mp4"}]}}}"#;
+        let tab_1080 = r#"{"code":0,"data":{"video_model_data":{"123":{"video_model":{"video_list":[{"quality_desc":"480p","codec_type":"bytevc1","vwidth":480,"vheight":854,"main_url":"https://media.example/480.mp4"},{"quality_desc":"1080p","codec_type":"bytevc1","vwidth":1080,"vheight":1920,"main_url":"https://media.example/1080.mp4"}]}}}}}"#;
+        let mut f = fixture(
+            r#"{"device_id":333,"install_id":444}"#,
+            200,
+            mobile_720,
+            false,
+            tab_1080,
+            None,
+        )
+        .await;
+        let source = Arc::get_mut(&mut f.source).unwrap();
+        source.mobile_url = Some(source.model_url.join("mobile").unwrap());
+
+        let ladder = f.source.ladder_for("123", &[1080], false).await.unwrap();
+        let selected = ladder.select_with_codec(1080, None, false).unwrap();
+        assert_eq!(selected.quality, 1080);
+        assert_eq!(selected.url.path(), "/1080.mp4");
+        assert_eq!(selected.qualities, vec![480, 720, 1080]);
+        assert_eq!(f.models.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ladder_for_skips_tab_when_mobile_already_has_requested_quality() {
+        let mobile_720 = r#"{"code":0,"data":{"video_id":"123","video_model":{"video_list":[{"quality_desc":"720p","codec_type":"h264","vwidth":720,"vheight":1280,"main_url":"https://media.example/720.mp4"}]}}}"#;
+        let mut f = fixture(
+            r#"{"device_id":333,"install_id":444}"#,
+            200,
+            mobile_720,
+            false,
+            "",
+            None,
+        )
+        .await;
+        let source = Arc::get_mut(&mut f.source).unwrap();
+        source.mobile_url = Some(source.model_url.join("mobile").unwrap());
+
+        let ladder = f.source.ladder_for("123", &[720], true).await.unwrap();
+        let selected = ladder.select_with_codec(720, None, true).unwrap();
+        assert_eq!(selected.quality, 720);
+        assert_eq!(f.models.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ladder_for_keeps_playable_720p_when_tab_upgrade_fails() {
+        let mobile_720 = r#"{"code":0,"data":{"video_id":"123","video_model":{"video_list":[{"quality_desc":"720p","codec_type":"bytevc1","vwidth":720,"vheight":1280,"main_url":"https://media.example/720.mp4"}]}}}"#;
+        let mut f = fixture(
+            r#"{"device_id":333,"install_id":444}"#,
+            200,
+            mobile_720,
+            false,
+            "",
+            None,
+        )
+        .await;
+        let source = Arc::get_mut(&mut f.source).unwrap();
+        source.mobile_url = Some(source.model_url.join("mobile").unwrap());
+
+        let ladder = f.source.ladder_for("123", &[1080], false).await.unwrap();
+        let selected = ladder.select_with_codec(1080, None, false).unwrap();
+        assert_eq!(selected.quality, 720);
+        assert_eq!(selected.url.path(), "/720.mp4");
+        assert_eq!(f.models.load(Ordering::SeqCst), 2);
     }
 }

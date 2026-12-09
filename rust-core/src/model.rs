@@ -140,6 +140,13 @@ impl PlaybackModel {
     }
 
     #[cfg(feature = "registered")]
+    pub(crate) fn has_quality(&self, quality: u16, prefer_avc: bool) -> bool {
+        self.variants
+            .iter()
+            .any(|row| row.quality == quality && (!prefer_avc || row.is_avc()))
+    }
+
+    #[cfg(feature = "registered")]
     pub(crate) fn extend(&mut self, other: Self) {
         for variant in other.variants {
             if !self
