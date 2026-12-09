@@ -62,8 +62,10 @@ fn f13(query: &[u8], body: &[u8], ts: u32, mobile: bool) -> Vec<u8> {
     ]
     .concat();
     let mut di: Vec<u32> = data
-        .chunks_exact(4)
-        .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_be_bytes(*b))
         .collect();
     for i in 0..112 {
         let x = di[i + 1];
