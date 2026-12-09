@@ -1484,18 +1484,23 @@ async function toggleFullscreen(view) {
   }
 }
 
-function showControls() {
+function showControls(event) {
   const view = state.player;
   if (!view) return;
+  if (event?.type === "keydown") view.keyboardControls = true;
+  else if (event?.type?.startsWith("pointer")) view.keyboardControls = false;
   delete watch.dataset.idle;
   clearTimeout(view.hideTimer);
   const video = state.playing?.video;
   if (!playerFullscreen() || !video || video.paused || video.ended || !view.drawer.hidden || !view.more.hidden) return;
   view.hideTimer = setTimeout(() => {
-    if (state.player === view && !watch.querySelector(".watch-header:hover, .watch-footer:hover, .watch-header:focus-within, .watch-footer:focus-within")) {
-      watch.dataset.idle = "true";
-    }
-  }, 2800);
+    if (state.player !== view || state.playing?.video !== video || !playerFullscreen() ||
+        video.paused || video.ended || view.scrubbing || !view.drawer.hidden || !view.more.hidden ||
+        watch.querySelector(".watch-header:hover, .watch-footer:hover") ||
+        view.keyboardControls && watch.querySelector(".watch-header:focus-within, .watch-footer:focus-within")) return;
+    if (document.activeElement?.closest(".watch-header, .watch-footer")) view.stage.focus({ preventScroll: true });
+    watch.dataset.idle = "true";
+  }, event?.type === "pointerleave" ? 500 : 1500);
 }
 
 function toggleMore(view, open, restoreFocus = false) {
@@ -2354,8 +2359,7 @@ const shortcut = document.querySelector(".global-search kbd");
 if (/Mac/.test(navigator.platform)) shortcut.textContent = "⌘ K";
 
 for (const item of nav) item.addEventListener("click", () => openSection(item.dataset.section, { focus: item.dataset.section === "search" ? "query" : null }));
-watch.addEventListener("pointermove", showControls);
-watch.addEventListener("pointerleave", showControls);
+for (const event of ["pointermove", "pointerdown", "pointerup", "pointercancel", "pointerleave"]) watch.addEventListener(event, showControls);
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -2364,7 +2368,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (event.altKey || event.ctrlKey || event.metaKey) return;
-  if (state.player && event.key !== "Escape") showControls();
+  if (state.player && event.key !== "Escape") showControls(event);
   if (event.key === "Escape") {
     if (playerFullscreen()) {
       event.preventDefault();
@@ -2406,6 +2410,13 @@ document.addEventListener("fullscreenchange", () => {
   syncFullscreen(state.player);
   showControls();
 });
+window.addEventListener("hongguo:fullscreenchange", event => {
+  if (typeof event.detail !== "boolean") return;
+  watch.toggleAttribute("data-fullscreen", event.detail);
+  syncFullscreen(state.player);
+  showControls();
+});
+window.ipc?.postMessage(JSON.stringify({ type: "fullscreen-state" }));
 window.addEventListener("pagehide", () => {
   if (state.playing) savePosition(state.playing, state.playing.video.ended, true);
 });

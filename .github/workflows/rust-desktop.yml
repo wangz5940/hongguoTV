@@ -42,7 +42,7 @@ jobs:
       - run: cargo +stable test --locked --no-default-features
       - run: node --input-type=module --check < ui/app.js
       - run: node --input-type=module --check < ui/mse.js
-      - run: node --test tests/danmaku.test.mjs tests/mse.test.mjs
+      - run: node --test tests/*.test.mjs
       - run: node --input-type=module --check < ui/settings.js
 
   package:

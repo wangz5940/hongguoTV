@@ -91,6 +91,7 @@ fn desktop(
 
     enum DesktopEvent {
         Fullscreen(bool),
+        SyncFullscreen,
     }
 
     // 网页里的全屏按钮通过 IPC 通知原生窗口，由 tao 接管真正的全屏。
@@ -145,14 +146,18 @@ fn desktop(
             let Ok(message) = serde_json::from_str::<serde_json::Value>(request.body()) else {
                 return;
             };
-            if message.get("type").and_then(serde_json::Value::as_str) != Some("fullscreen") {
-                return;
-            }
-            let value = message
-                .get("value")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let _ = fullscreen.send_event(DesktopEvent::Fullscreen(value));
+            let event = match message.get("type").and_then(serde_json::Value::as_str) {
+                Some("fullscreen") => {
+                    let Some(value) = message.get("value").and_then(serde_json::Value::as_bool)
+                    else {
+                        return;
+                    };
+                    DesktopEvent::Fullscreen(value)
+                }
+                Some("fullscreen-state") => DesktopEvent::SyncFullscreen,
+                _ => return,
+            };
+            let _ = fullscreen.send_event(event);
         })
         .with_new_window_req_handler(move |url, _| {
             if hongguo_desktop::catalog::is_official_player_url(&url)
@@ -165,12 +170,14 @@ fn desktop(
         })
         .build(&window)
         .context(webview_error)?;
+    let mut reported_fullscreen = false;
     event_loop.run(move |event, _, flow| {
         #[cfg(target_os = "windows")]
         let _keep_alive = (&runtime, &server, &window, &webview, &web_context);
         #[cfg(not(target_os = "windows"))]
         let _keep_alive = (&runtime, &server, &window, &webview);
         *flow = ControlFlow::Wait;
+        let sync_requested = matches!(&event, Event::UserEvent(DesktopEvent::SyncFullscreen));
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -184,6 +191,17 @@ fn desktop(
                 });
             }
             _ => {}
+        }
+        // 系统按钮也能切换全屏，页面必须跟随窗口的实际状态。
+        let full = window.fullscreen().is_some();
+        if sync_requested || full != reported_fullscreen {
+            let script = format!(
+                "window.dispatchEvent(new CustomEvent('hongguo:fullscreenchange', {{ detail: {full} }}));"
+            );
+            match webview.evaluate_script(&script) {
+                Ok(()) => reported_fullscreen = full,
+                Err(error) => eprintln!("同步全屏状态失败：{error}"),
+            }
         }
     })
 }
