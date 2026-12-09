@@ -1309,8 +1309,8 @@ function leavePlayer() {
     clearTimeout(state.player.hideTimer);
     clearTimeout(state.player.sleepTimer);
     clearInterval(state.player.clockTimer);
+    if (playerFullscreen()) toggleFullscreen(state.player);
     state.player = null;
-    if (document.fullscreenElement === watch) document.exitFullscreen().catch(() => {});
     watch.hidden = true;
     watch.replaceChildren();
     shell.hidden = false;
@@ -1454,13 +1454,43 @@ function syncWatchDrawer(view) {
   view.drawer.dataset.mode = view.panel.hidden ? "comments" : "episodes";
 }
 
+function playerFullscreen() {
+  return watch.hasAttribute("data-fullscreen") || document.fullscreenElement === watch;
+}
+
+function syncFullscreen(view) {
+  const control = view?.fullscreen;
+  if (!control) return;
+  const full = playerFullscreen();
+  setPlaybackIcon(control, full ? "退出全屏" : "全屏", full ? "windowed" : "fullscreen");
+  control.setAttribute("aria-pressed", String(full));
+}
+
+async function toggleFullscreen(view) {
+  const full = playerFullscreen();
+  // 桌面端交给原生窗口进入全屏，浏览器预览回退到页面全屏。
+  if (window.ipc?.postMessage) {
+    watch.toggleAttribute("data-fullscreen", !full);
+    window.ipc.postMessage(JSON.stringify({ type: "fullscreen", value: !full }));
+    syncFullscreen(view);
+    showControls();
+    return;
+  }
+  try {
+    if (full) await document.exitFullscreen();
+    else await watch.requestFullscreen();
+  } catch {
+    if (view?.fullscreen) view.fullscreen.hidden = true;
+  }
+}
+
 function showControls() {
   const view = state.player;
   if (!view) return;
   delete watch.dataset.idle;
   clearTimeout(view.hideTimer);
   const video = state.playing?.video;
-  if (document.fullscreenElement !== watch || !video || video.paused || video.ended || !view.drawer.hidden || !view.more.hidden) return;
+  if (!playerFullscreen() || !video || video.paused || video.ended || !view.drawer.hidden || !view.more.hidden) return;
   view.hideTimer = setTimeout(() => {
     if (state.player === view && !watch.querySelector(".watch-header:hover, .watch-footer:hover, .watch-header:focus-within, .watch-footer:focus-within")) {
       watch.dataset.idle = "true";
@@ -1780,13 +1810,8 @@ function createPlayer(detail, feed) {
   view.danmakuNote.setAttribute("role", "status");
   view.danmakuNote.hidden = true;
   settings.append(view.menu, speed, danmaku, view.commentsButton, view.quality, view.moreButton);
-  if (document.fullscreenEnabled && watch.requestFullscreen) {
-    view.fullscreen = playbackButton("全屏", "fullscreen", async () => {
-      try {
-        if (document.fullscreenElement === watch) await document.exitFullscreen();
-        else await watch.requestFullscreen();
-      } catch { view.fullscreen.hidden = true; }
-    });
+  if (window.ipc?.postMessage || (document.fullscreenEnabled && watch.requestFullscreen)) {
+    view.fullscreen = playbackButton("全屏", "fullscreen", () => toggleFullscreen(view));
     settings.append(view.fullscreen);
   }
   transport.append(basic, settings);
@@ -2341,9 +2366,9 @@ document.addEventListener("keydown", (event) => {
   if (event.altKey || event.ctrlKey || event.metaKey) return;
   if (state.player && event.key !== "Escape") showControls();
   if (event.key === "Escape") {
-    if (document.fullscreenElement === watch) {
+    if (playerFullscreen()) {
       event.preventDefault();
-      document.exitFullscreen().catch(() => {});
+      toggleFullscreen(state.player);
     } else if (state.player) {
       if (!state.player.more.hidden) toggleMore(state.player, false, true);
       else if (!state.player.panel.hidden) toggleEpisodes(state.player, false, true);
@@ -2376,11 +2401,9 @@ document.addEventListener("keydown", (event) => {
   }
 });
 document.addEventListener("fullscreenchange", () => {
-  const control = state.player?.fullscreen;
-  if (control) {
-    const full = document.fullscreenElement === watch;
-    setPlaybackIcon(control, full ? "退出全屏" : "全屏", full ? "windowed" : "fullscreen");
-  }
+  // 浏览器预览走页面全屏时，同样用属性驱动播放器布局。
+  if (!window.ipc?.postMessage) watch.toggleAttribute("data-fullscreen", document.fullscreenElement === watch);
+  syncFullscreen(state.player);
   showControls();
 });
 window.addEventListener("pagehide", () => {

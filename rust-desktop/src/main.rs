@@ -84,12 +84,18 @@ fn desktop(
     use tao::{
         dpi::LogicalSize,
         event::{Event, WindowEvent},
-        event_loop::{ControlFlow, EventLoop},
-        window::{Theme, WindowBuilder},
+        event_loop::{ControlFlow, EventLoopBuilder},
+        window::{Fullscreen, Theme, WindowBuilder},
     };
     use wry::{NewWindowResponse, WebViewBuilder};
 
-    let event_loop = EventLoop::new();
+    enum DesktopEvent {
+        Fullscreen(bool),
+    }
+
+    // 网页里的全屏按钮通过 IPC 通知原生窗口，由 tao 接管真正的全屏。
+    let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
+    let fullscreen = event_loop.create_proxy();
     let window = WindowBuilder::new()
         .with_title("hongguoTV")
         .with_theme(Some(Theme::Dark))
@@ -135,6 +141,19 @@ fn desktop(
         .with_background_color((17, 19, 23, 255))
         .with_url(&server.url)
         .with_navigation_handler(move |url| url.starts_with(&scope))
+        .with_ipc_handler(move |request| {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(request.body()) else {
+                return;
+            };
+            if message.get("type").and_then(serde_json::Value::as_str) != Some("fullscreen") {
+                return;
+            }
+            let value = message
+                .get("value")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let _ = fullscreen.send_event(DesktopEvent::Fullscreen(value));
+        })
         .with_new_window_req_handler(move |url, _| {
             if hongguo_desktop::catalog::is_official_player_url(&url)
                 || hongguo_desktop::updates::is_project_url(&url)
@@ -152,12 +171,19 @@ fn desktop(
         #[cfg(not(target_os = "windows"))]
         let _keep_alive = (&runtime, &server, &window, &webview);
         *flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            *flow = ControlFlow::Exit;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => *flow = ControlFlow::Exit,
+            Event::UserEvent(DesktopEvent::Fullscreen(full)) => {
+                window.set_fullscreen(if full {
+                    Some(Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
+            }
+            _ => {}
         }
     })
 }
