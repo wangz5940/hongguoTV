@@ -51,6 +51,27 @@ class MainActivity : Activity() {
     private val muted get() = TvStyle.muted
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newFixedThreadPool(3)
+    private val playbackSession = PlaybackDeviceSession(
+        store = PreferencesPlaybackDeviceStore { getSharedPreferences("playback_device", MODE_PRIVATE) },
+        deviceFactory = { androidPlaybackDevice(this) },
+    )
+    private val selectedRequestSigner: AppRequestSigner by lazy {
+        if (BuildConfig.NATIVE_SIGNING_SDK_AVAILABLE) NativePlaybackSigner(applicationContext)
+        else KotlinAppRequestSigner()
+    }
+    // Activity.applicationContext is available only after attachment; defer SDK construction.
+    private val appRequestSigner = object : AppRequestSigner {
+        override val backend = if (BuildConfig.NATIVE_SIGNING_SDK_AVAILABLE) SigningBackend.NATIVE_SDK else SigningBackend.KOTLIN_V5
+        override fun sign(input: AppSigningInput) = selectedRequestSigner.sign(input)
+        override fun observeResponse(url: String, status: Int, headers: Map<String, List<String>>) =
+            selectedRequestSigner.observeResponse(url, status, headers)
+    }
+    private val playbackContexts = PlaybackContextProvider(playbackSession, onAccountUpdated = { previous, next ->
+        main.post { if (::cloudAccount.isInitialized) cloudAccount.updatePlaybackCredentials(previous, next) }
+    }, requestSigner = appRequestSigner)
+    private val repository = ContentRepository(playbackSession = playbackSession, playbackContexts = playbackContexts,
+        usePlaybackContext = { playbackContexts.accountPlaybackEnabled || BuildConfig.NATIVE_SIGNING_SDK_AVAILABLE })
+    private val playbackPreferences get() = getSharedPreferences("playback_options", MODE_PRIVATE)
     @Suppress("DEPRECATION") // Some older televisions report only FEATURE_TELEVISION.
     private val handset by lazy {
         if (BuildConfig.FORCE_TV_CONTROLS) return@lazy false
@@ -63,7 +84,6 @@ class MainActivity : Activity() {
             !features.hasSystemFeature(PackageManager.FEATURE_TELEVISION) &&
             features.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
     }
-    private val repository = ContentRepository(playbackSession = PlaybackDeviceSession.shared)
     private var phoneSettingsOpen = false
     private var phoneFeed: PhoneFeed? = null
     private var phoneFeedRequest: Any? = null
@@ -216,7 +236,7 @@ class MainActivity : Activity() {
     }
     private val preparedNext =
         PreparedSlot<OpenedStream>({ android.os.SystemClock.elapsedRealtime() })
-    private val recentPlaybackSources = PlaybackSourceCache()
+    private var recentPlaybackSources = PlaybackSourceCache()
     private var prefetchJob: java.util.concurrent.Future<*>? = null
     private var prefetchScope: RequestScope? = null
 
@@ -758,11 +778,13 @@ class MainActivity : Activity() {
         CodecCapabilities.init(this)
         CodecCapabilities.logDeviceCapabilities()
         cloudAccount =
-            AccountController(this) { remote ->
+            AccountController(this, playbackContexts) { remote ->
                 openDetail(remote.series, true, cloudProgress = remote)
             }
+        playbackContexts.configure(playbackPreferences.getBoolean("account-playback", false), null, restored = false)
         cloudAccount.onHistoryChanged = {
             if (handset) phoneUi.refreshAccount()
+            updatePlaybackContext()
             settingsAccountStatus?.text = accountSettingsLabel()
             if (homeFeedIdentity != cloudAccount.recommendationIdentity) {
                 homeFeedState.refresh(resetRecommendations = true)
@@ -1407,6 +1429,8 @@ class MainActivity : Activity() {
                         decoderMode = ::decoderMode,
                         qualityRecovery = qualityRecovery,
                         autoQualityDowngrade = library.autoQualityDowngrade,
+                        playbackSession = playbackSession,
+                        playbackContexts = playbackContexts,
                     ),
                     Media3TrialPlayback(this, library.playbackSpeed, library.frameMode, decoderRecovery) { library.videoDecoderMode },
                     autoPreview = library.homeAutoplay,
@@ -2567,8 +2591,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updatePlaybackContext() {
+        if (!playbackContexts.configure(playbackPreferences.getBoolean("account-playback", false),
+                cloudAccount.playbackCredentials(), cloudAccount.playbackAccountRestored)) return
+        recentPlaybackSources = PlaybackSourceCache()
+        cancelPrefetch()
+        cancelWork()
+        if (screen == "player" && detail != null) {
+            val position = currentPosition()
+            val autoplay = player?.playWhenReady ?: requestedAutoplay
+            releasePlayer()
+            playEpisode(episodeIndex, position, autoplay)
+        }
+    }
+
     private fun accountSettingsLabel() =
-        if (cloudAccount.signedIn) "当前已登录红果账户" else "当前未登录，可继续使用本机收藏与历史"
+        (if (cloudAccount.signedIn) "当前已登录红果账户" else "当前未登录，可继续使用本机收藏与历史") +
+            if (playbackContexts.accountPlaybackEnabled) "\n${playbackContexts.accountPlaybackStatus()}" else ""
 
     // 分类与内容并列显示；焦点位置仅在当前应用会话内记忆。
     private fun settings(parent: LinearLayout) {
@@ -2770,6 +2809,12 @@ class MainActivity : Activity() {
                         setPadding(0, 0, 0, dp(14))
                     })
                     setting("登录与账户管理") { cloudAccount.show() }
+                    toggle("账号播放（实验）", playbackPreferences.getBoolean("account-playback", false)) { enabled ->
+                        playbackPreferences.edit().putBoolean("account-playback", enabled).apply()
+                        updatePlaybackContext()
+                        settingsAccountStatus?.text = accountSettingsLabel()
+                    }
+                    content.addView(text("默认关闭。开启后需使用短信重新登录；网页登录暂不支持。效果仍需实机验证。", 14f, muted))
                     setting("手机控制台 · 搜索 / 遥控 / 账户片单") { phoneConsole.show(null) }
                 }
                 4 -> {
@@ -3671,6 +3716,7 @@ class MainActivity : Activity() {
 
                         override fun onRenderedFirstFrame() {
                             if (active() && waitingForFirstFrame) {
+                                playbackContexts.recordFirstFrame(requestedId)
                                 playbackFirstFrame()
                                 android.util.Log.i(
                                     "HongguoTV",
@@ -4632,6 +4678,10 @@ class MainActivity : Activity() {
         cancelPrefetch()
         // 确定性失败（本集无任何可解码档，bytevc2 锁定集）：重试与降档都只会得到同一结果，
         // 不再进入自动恢复预算，不给降档按钮；手动重试保留（供给可能随服务端转码翻转）。
+        val causes = generateSequence(problem) { it.cause }.take(8).toList()
+        val accountUnavailable = causes.any { it is PlaybackAccountException }
+        val cooling = causes.any { it is PlaybackCooldownException }
+        val signingUnavailable = causes.any { it is AppSigningException }
         val noPlayableQuality =
             generateSequence(problem) { it.cause }.take(8).any { it is NoPlayableQualityException }
         // A failure belongs to this episode and decoder mode; profile, level and bitstream damage
@@ -4701,15 +4751,15 @@ class MainActivity : Activity() {
             if (problem is PlaybackException)
                 problem.errorCode in 2000..2999 ||
                     problem.errorCode == PlaybackException.ERROR_CODE_TIMEOUT
-            else problem is java.io.IOException && !noPlayableQuality
+            else problem is java.io.IOException && !noPlayableQuality && !accountUnavailable && !cooling && !signingUnavailable
         // 按钮直接指向阶梯里真实存在的更低档：没有就明说，不再让用户循环点一个必然重放
         // 同一流（如本集仅剩电视解不了的 1080P）的按钮。
         val lowerTier =
-            if (noPlayableQuality) null else nextLowerQuality(attemptedQuality, currentTiers)
+            if (noPlayableQuality || accountUnavailable || cooling || signingUnavailable) null else nextLowerQuality(attemptedQuality, currentTiers)
         playbackText.text =
             when {
                 noPlayableQuality && !library.autoQualityDowngrade -> "已关闭自动降低清晰度，当前档位无法播放，可手动切换清晰度或解码方式。"
-                noPlayableQuality -> lastPlaybackFailure
+                noPlayableQuality || accountUnavailable || cooling || signingUnavailable -> lastPlaybackFailure
                 decoding && lowerTier != null -> "电视无法解码当前视频，可尝试更低清晰度。"
                 decoding -> "当前解码方式无法播放本集，可尝试切换解码方式。"
                 else -> "$lastPlaybackFailure · 可手动重试"
@@ -4732,6 +4782,7 @@ class MainActivity : Activity() {
             lateinit var decoderButton: TextView
             decoderButton = addButton(actions, "切换解码方式") { showVideoDecoderPicker(decoderButton, true) }
         }
+        if (accountUnavailable) addButton(actions, "账户管理") { cloudAccount.show() }
         addButton(actions, "返回选集") { returnToDetail(true) }
         addButton(actions, "查看错误详情") { tvTools.info("播放诊断", playbackDiagnostics().trim(), currentFocus) }
         if (retryable && !sleepStopped) {
@@ -6334,6 +6385,7 @@ class MainActivity : Activity() {
 
     // 页面销毁时释放播放器、请求和工作线程，避免资源继续持有旧 Activity。
     override fun onDestroy() {
+        playbackContexts.close()
         phoneConsole.stop()
         gradualPreloader?.close()
         generation++

@@ -20,6 +20,15 @@ class SignerV5Test {
         val expected = fixture.getJSONObject("headers")
         assertEquals(expected.keys().asSequence().toSet(), actual.headers.keys)
         expected.keys().forEach { assertEquals(it, expected.getString(it), actual.headers[it]) }
+        // The f16 repair changes only the encrypted envelope, not ticket selection,
+        // body digest, protocol version, or the other headers from the earlier vector.
+        val previous = JSONObject(javaClass.getResource("/signing-v5-playback-312.json")!!.readText())
+        assertEquals(previous.getString("url"), actual.url)
+        val previousHeaders = previous.getJSONObject("headers")
+        expected.keys().asSequence().filter { it != "x-medusa" }.forEach {
+            assertEquals(it, previousHeaders.getString(it), actual.headers[it])
+        }
+        assertNotEquals(previousHeaders.getString("x-medusa"), actual.headers["x-medusa"])
     }
 
     @Test fun matchesCarrierVectorsAcrossAllFourTimestampVariants() {

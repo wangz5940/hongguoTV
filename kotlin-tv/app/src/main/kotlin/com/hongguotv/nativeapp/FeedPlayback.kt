@@ -99,6 +99,7 @@ internal class PublicFeedBackend(
     private val decoderMode: (String) -> VideoDecoderMode = { VideoDecoderMode.AUTOMATIC },
     private val qualityRecovery: PlaybackQualityRecovery = PlaybackQualityRecovery(),
     private val autoQualityDowngrade: Boolean = true,
+    private val playbackContexts: com.hongguotv.core.PlaybackContextProvider? = null,
 ) : FeedBackend {
     companion object {
         // Reuse idle public TLS connections across homepage visits. Dispatchers remain per backend,
@@ -107,7 +108,11 @@ internal class PublicFeedBackend(
     }
 
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val repository = ContentRepository(http, playbackSession = playbackSession)
+    private val repository = ContentRepository(http, playbackSession = playbackSession, playbackContexts = playbackContexts,
+        usePlaybackContext = {
+            playbackContexts?.accountPlaybackEnabled == true ||
+                playbackContexts?.requestSigner?.backend == com.hongguotv.core.SigningBackend.NATIVE_SDK
+        })
     override fun related(series: Series) = RelatedWorks.ordered(series, repository.related(series.id))
 
     private val recommendationAccount = account

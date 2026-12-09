@@ -94,6 +94,8 @@ constructor(
     private val clock: () -> Long = System::currentTimeMillis,
     private val playbackSession: PlaybackDeviceSession = PlaybackDeviceSession(),
     private val sleep: (Long) -> Unit = Thread::sleep,
+    private val playbackContexts: PlaybackContextProvider? = null,
+    private val usePlaybackContext: () -> Boolean = { true },
 ) {
     // 签名时钟与应用时钟同源：测试可注入，重签后的 ts/_rticket 保持在同一时间基上。
     private val signer = Signer(clock)
@@ -803,6 +805,7 @@ constructor(
         strict: Boolean = false,
         mobileV5: Boolean = false,
         host: String = PlaybackRoutePreference.host() ?: PlayRetryPlan.host(0),
+        signing: MobilePlaybackSigner = MobilePlayback.signer,
     ): JSONObject? {
         val extra = mapOf(
             "video_id" to id, "video_id_type" to "0", "device_level" to "1",
@@ -810,7 +813,7 @@ constructor(
             "use_os_player" to "0", "video_platform" to "1024", "source" to "0",
             "from_video_id" to "",
         )
-        val request = if (mobileV5) MobilePlayback.videoTabRequest(id, identity.values, host, clock())
+        val request = if (mobileV5) MobilePlayback.videoTabRequest(id, identity.values, host, clock(), signing)
         else playbackRequest(
             "https://$host/reading/bookapi/video_tab/multi_video_model/v1/",
             identity, extra,
@@ -895,13 +898,16 @@ constructor(
     /** Prepare the anonymous session separately from the model request's short deadline. */
     fun preparePlaybackSession() {
         RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(15)) {
-            playbackSession.profile(http)
+            if (usePlaybackContext() && playbackContexts != null) playbackContexts.snapshot(http, false)
+            else playbackSession.profile(http)
         }
     }
 
-    fun shouldDeferPlaybackPrefetch(): Boolean = playbackSession.shouldDeferPlaybackPrefetch(clock())
+    fun shouldDeferPlaybackPrefetch(): Boolean =
+        if (usePlaybackContext() && playbackContexts != null) playbackContexts.deferPrefetch()
+        else playbackSession.shouldDeferPlaybackPrefetch(clock())
 
-    /** v5 model requests use the same anonymous registration across foreground and prefetch. */
+    /** v5 model requests use the same device/account snapshot across foreground and prefetch. */
     fun streamLadderWithCompatibility(
         id: String,
         metadataAhead: List<String> = emptyList(),
@@ -911,12 +917,13 @@ constructor(
         onPrimaryEmpty: (() -> Unit)? = null,
     ): StreamLadder =
         RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(if (speculative) 2 else 8)) {
-            val profile = if (speculative) playbackSession.existing()
+            val context = playbackContexts?.takeIf { usePlaybackContext() }?.snapshot(http, speculative)
+            val profile = context?.profile ?: if (speculative) playbackSession.existing()
                 ?: throw IOException("播放设备尚未就绪") else playbackSession.profile(http)
             val pinnedHost = PlaybackRoutePreference.host()
             val pinnedRoute = pinnedHost?.let { PlaybackRoutes.Route(single = false, host = it) }
             fun read(identity: PlaybackDeviceSession.Profile): StreamLadder = try {
-                mobileStreamLadder(id, identity, speculative, acceptable, preferredQuality, onPrimaryEmpty, pinnedHost).also {
+                mobileStreamLadder(id, identity, speculative, acceptable, preferredQuality, onPrimaryEmpty, pinnedHost, context).also {
                     RequestScope.ensureActive()
                     if (!speculative && pinnedRoute != null) identity.routes.success(pinnedRoute, clock())
                     identity.recordPlayableModel()
@@ -928,17 +935,21 @@ constructor(
                 }
                 throw failure
             }
-            try {
-                read(profile)
-            } catch (empty: EmptyPlaybackResponseException) {
-                if (speculative || !empty.allPlaybackModelsEmpty) throw empty
-                val replacement = playbackSession.recoverEmptyModels(http, profile) ?: throw empty
-                // Retry once inside the original eight-second deadline, with no recursive rotation.
-                try { read(replacement) } catch (failure: IOException) {
-                    failure.addSuppressed(empty)
-                    throw failure
+            val operation = {
+                try {
+                    read(profile)
+                } catch (empty: EmptyPlaybackResponseException) {
+                    // Account/signing experiments retain their snapshot and bounded request gate.
+                    // The regular anonymous path keeps the latest verified identity recovery.
+                    if (context != null || speculative || !empty.allPlaybackModelsEmpty) throw empty
+                    val replacement = playbackSession.recoverEmptyModels(http, profile) ?: throw empty
+                    try { read(replacement) } catch (failure: IOException) {
+                        failure.addSuppressed(empty)
+                        throw failure
+                    }
                 }
             }
+            if (context == null) operation() else playbackContexts!!.resolve(context, id, operation)
         }
 
     private fun mobileStreamLadder(
@@ -949,15 +960,18 @@ constructor(
         preferredQuality: Int?,
         onPrimaryEmpty: (() -> Unit)?,
         pinnedHost: String?,
+        context: PlaybackContextProvider.Context? = null,
     ): StreamLadder {
-        val primaryTransport = if (!speculative && pinnedHost == null) reserveModelRouteTime(http) else http
+        val modelHttp = context?.transport(http) ?: http
+        val signing = if (context == null) MobilePlayback.signer else MobilePlayback.deferredSigner
+        val primaryTransport = if (!speculative && pinnedHost == null) reserveModelRouteTime(modelHttp) else modelHttp
         return try {
-            MobilePlayback.ladder(id, profile.values, primaryTransport, MobilePlayback.signer, clock(),
-                host = pinnedHost, acceptable = acceptable)
+            MobilePlayback.ladder(id, profile.values, primaryTransport, signing, clock(),
+                host = pinnedHost, acceptable = acceptable, accountTransport = context != null)
                 .let { ladder ->
                     profile.recordPlayablePrimaryModel()
                     if (preferredQuality == null || ladder.renditions.any { it.quality == preferredQuality && acceptable(it) }) ladder
-                    else addPreferredQuality(ladder, id, profile, pinnedHost, preferredQuality, acceptable)
+                    else addPreferredQuality(ladder, id, profile, pinnedHost, preferredQuality, acceptable, context)
                 }
         } catch (primary: IOException) {
             RequestScope.ensureActive()
@@ -969,18 +983,18 @@ constructor(
             }
             if (speculative || (empty == null && (pinnedHost != null || !modelTimedOut(primary)))) throw primary
             if (empty != null) onPrimaryEmpty?.invoke()
-            val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+            val transport = modelHttp.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
             val trace = PlaybackRequestTrace()
             val (entry, tabHost) = try {
-                mobileVideoTabModel(id, profile, trace, transport, pinnedHost)
+                mobileVideoTabModel(id, profile, trace, transport, pinnedHost, signing)
             } catch (tabs: EmptyPlaybackResponseException) {
                 var finalEmpty: EmptyPlaybackResponseException? = null
                 if (pinnedHost == null && System.nanoTime() < RequestScope.deadlineAtMost(Long.MAX_VALUE)) {
                     // GET and current POST can differ on the same host. Manual LF already uses
                     // this model, so try it before declaring every automatic route empty.
                     try {
-                        return MobilePlayback.ladder(id, profile.values, http, MobilePlayback.signer, clock(),
-                            host = PlayRetryPlan.host(2), acceptable = acceptable)
+                        return MobilePlayback.ladder(id, profile.values, modelHttp, signing, clock(),
+                            host = PlayRetryPlan.host(2), acceptable = acceptable, accountTransport = context != null)
                     } catch (fallback: IOException) {
                         RequestScope.ensureActive()
                         if (fallback !is EmptyPlaybackResponseException) {
@@ -1027,7 +1041,7 @@ constructor(
             // The tab model can contain only bytevc2. The mobile model on the same host can supply HEVC.
             try {
                 MobilePlayback.ladder(
-                    id, profile.values, http, MobilePlayback.signer, clock(), host = tabHost, acceptable = acceptable,
+                    id, profile.values, modelHttp, signing, clock(), host = tabHost, acceptable = acceptable, accountTransport = context != null,
                 )
             } catch (alternate: IOException) {
                 RequestScope.ensureActive()
@@ -1049,6 +1063,7 @@ constructor(
         pinnedHost: String?,
         preferredQuality: Int,
         acceptable: (Rendition) -> Boolean,
+        context: PlaybackContextProvider.Context? = null,
     ): StreamLadder {
         val now = System.nanoTime()
         val limit = RequestScope.deadlineAtMost(now + TimeUnit.MILLISECONDS.toNanos(1200))
@@ -1058,8 +1073,9 @@ constructor(
         return try {
             RequestScope.withDeadline(limit) {
                 val host = pinnedHost ?: PlayRetryPlan.host(0)
-                val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
-                val model = tabVideoModel(id, profile, transport = transport, strict = true, mobileV5 = true, host = host)
+                val transport = context?.transport(http) ?: http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+                val signing = if (context == null) MobilePlayback.signer else MobilePlayback.deferredSigner
+                val model = tabVideoModel(id, profile, transport = transport, strict = true, mobileV5 = true, host = host, signing = signing)
                     ?.optJSONObject("video_model") ?: return@withDeadline ladder
                 val upgrades = PlaybackModels.renditions(model).filter { it.quality == preferredQuality && acceptable(it) }
                 if (upgrades.isEmpty()) ladder else StreamLadder(ladder.renditions, upgrades)
@@ -1086,9 +1102,10 @@ constructor(
         trace: PlaybackRequestTrace,
         transport: OkHttpClient,
         pinnedHost: String?,
+        signing: MobilePlaybackSigner = MobilePlayback.signer,
     ): Pair<JSONObject?, String> {
         if (pinnedHost != null) {
-            return tabVideoModel(id, profile, trace, transport, strict = true, mobileV5 = true, host = pinnedHost) to pinnedHost
+            return tabVideoModel(id, profile, trace, transport, strict = true, mobileV5 = true, host = pinnedHost, signing = signing) to pinnedHost
         }
         val failures = mutableListOf<IOException>()
         fun fail(error: IOException): Nothing {
@@ -1102,7 +1119,7 @@ constructor(
             }
             val client = if (index < PlayRetryPlan.hosts.lastIndex) reserveModelRouteTime(transport) else transport
             val model = try {
-                tabVideoModel(id, profile, trace, client, strict = true, mobileV5 = true, host = host)
+                tabVideoModel(id, profile, trace, client, strict = true, mobileV5 = true, host = host, signing = signing)
             } catch (failure: IOException) {
                 RequestScope.ensureActive()
                 if (failure !is EmptyPlaybackResponseException && !modelTimedOut(failure)) {

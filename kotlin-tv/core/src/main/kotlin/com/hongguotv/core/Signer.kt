@@ -489,6 +489,21 @@ internal class Signer(
         playback: Boolean = false,
     ): Request {
         val now = clock()
+        if (mobileV5) {
+            // App GETs sign MD5(empty), not a zero digest. Keep identity separate for passport
+            // routes which omit did/iid from their query, and use the wider v5 ticket search.
+            val signed = signPlayback(base, values, body ?: ByteArray(0), now, identity ?: device)
+            val headers = signed.headers.toMutableMap().apply {
+                put("User-Agent", PlaybackDeviceDefaults.userAgent(identity ?: device))
+                put("Accept", "application/json; charset=utf-8")
+                put("x-ss-req-ticket", signed.url.substringAfterLast("_rticket=").substringBefore('&'))
+                put("x-xs-from-web", "0")
+                put("sdk-version", "2")
+                put("passport-sdk-version", "5051452")
+                if (body == null) { remove("Content-Type"); remove("x-ss-stub") }
+            }
+            return Request(signed.url, headers, body)
+        }
         val ts = (now / 1000).toInt()
         var ticket = now
         var query: String
@@ -547,6 +562,7 @@ internal class Signer(
         values: Map<String, String>,
         body: ByteArray? = null,
         now: Long = clock(),
+        identity: Map<String, String>? = null,
     ): Request {
         val ts = (now / 1000).toInt()
         for (offset in 0..1023) {
@@ -561,7 +577,7 @@ internal class Signer(
                 "x-xs-from-web" to "0", "x-khronos" to ts.toString(),
                 "x-ladon" to be32(ts).base64(), "x-argus" to le32(ts).base64(),
                 "x-gorgon" to gorgon(query, body, ts, (random() * 65536).toInt()),
-                "x-helios" to helios(ts), "x-medusa" to medusa(url, body, ts, if (mobileV5) values else null),
+                "x-helios" to helios(ts), "x-medusa" to medusa(url, body, ts, if (mobileV5) identity ?: values else null),
             )
             if (mobileV5) headers.keys.retainAll(setOf("x-khronos", "x-helios", "x-medusa"))
             if (body != null) {

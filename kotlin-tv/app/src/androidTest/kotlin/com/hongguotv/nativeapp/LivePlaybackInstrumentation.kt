@@ -45,6 +45,11 @@ class LivePlaybackInstrumentation : Instrumentation() {
     private var lowMemoryProfile = false
     private var hevcRecovery = false
     private var softwareOverload = false
+    private var nativeSigningProbe = false
+    private var nativePlaybackSamples = false
+    private var nativePlaybackCompare = false
+    private var nativeSigningCapture = false
+    private var nativePlaybackSettle = false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         if (arguments?.getString("updateAcceptance") != null) updateArgs = arguments
@@ -66,6 +71,11 @@ class LivePlaybackInstrumentation : Instrumentation() {
         if (series != null && episode != null && duration != null) {
             catalogSample = Triple(series, episode, duration)
         }
+        nativeSigningProbe = arguments?.getString("nativeSigningProbe") == "true"
+        nativePlaybackSamples = arguments?.getString("nativePlaybackSamples") == "true"
+        nativePlaybackCompare = arguments?.getString("nativePlaybackCompare") == "true"
+        nativeSigningCapture = arguments?.getString("nativeSigningCapture") == "true"
+        nativePlaybackSettle = arguments?.getString("nativePlaybackSettle") == "true"
         start()
     }
 
@@ -118,6 +128,9 @@ class LivePlaybackInstrumentation : Instrumentation() {
         if (phoneStartupSamples) { Issue179PlaybackAcceptance.run(this, phoneStartup = true); return }
         if (issue168Samples) { Issue179PlaybackAcceptance.run(this, stallDuringPlayback = true); return }
         if (issue179Samples) { Issue179PlaybackAcceptance.run(this); return }
+        if (nativeSigningProbe || nativeSigningCapture) { NativeSigningAcceptance.run(this, nativeSigningCapture); return }
+        if (nativePlaybackCompare || nativePlaybackSettle) { NativeSigningAcceptance.compare(this, nativePlaybackSettle); return }
+        if (nativePlaybackSamples) { Issue102PlaybackAcceptance.run(this, native = true); return }
         if (issue102Samples) { Issue102PlaybackAcceptance.run(this); return }
         val result = Bundle()
         var activity: MainActivity? = null

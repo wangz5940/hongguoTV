@@ -45,6 +45,9 @@ internal fun playbackFailureSummary(problem: Throwable): String {
         }
         return "播放设备注册失败"
     }
+    causes.filterIsInstance<com.hongguotv.core.PlaybackAccountException>().firstOrNull()?.let { return it.message ?: "账号播放会话不可用" }
+    causes.filterIsInstance<com.hongguotv.core.AppSigningException>().firstOrNull()?.let { return it.message ?: "播放签名不可用" }
+    causes.filterIsInstance<com.hongguotv.core.PlaybackCooldownException>().firstOrNull()?.let { return it.message ?: "播放服务暂时无响应" }
     if (causes.any { it is NoPlayableQualityException })
         return "本集没有符合当前清晰度和解码能力的片源，可尝试其他集数或解码方式"
     if (causes.any { it is EmptyPlaybackResponseException }) return "播放信息接口返回空响应"
