@@ -542,7 +542,13 @@ async fn catalog(
             None => site.discover(category, page).await,
         }
     } else {
-        site.search(keyword, page).await
+        match app.social.search(keyword, page).await {
+            Ok(results) => Ok(results),
+            Err(primary_err) => match site.search(keyword, page).await {
+                Ok(results) => Ok(results),
+                Err(_) => Err(primary_err),
+            },
+        }
     };
     result.map(Json).map_err(ApiError::upstream)
 }

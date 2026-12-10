@@ -31,6 +31,8 @@ mod cloud_library;
 #[path = "discovery.rs"]
 mod discovery;
 pub use discovery::{DiscoveryCursor, DiscoveryGroup, valid_discovery_filters};
+#[path = "search.rs"]
+mod search;
 #[path = "seasons.rs"]
 mod seasons;
 pub use crate::catalog_rules::danmaku::Danmaku;
@@ -105,6 +107,7 @@ pub struct Social {
     signer: Signer,
     related: Cache<String, Vec<RelatedWork>>,
     comments: Cache<CommentKey, DanmakuPage>,
+    search_cursors: Cache<search::SearchCursorKey, search::SearchCursor>,
 }
 
 impl Social {
@@ -122,6 +125,7 @@ impl Social {
             signer: Signer::new(now_ms()),
             related: Mutex::default(),
             comments: Mutex::default(),
+            search_cursors: Mutex::default(),
         })
     }
 
