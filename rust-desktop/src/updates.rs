@@ -10,8 +10,8 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::catalog::read_limited;
 
-pub const PROJECT: &str = "https://github.com/N3urda/hongguoTV";
-const RELEASES: &str = "https://api.github.com/repos/N3urda/hongguoTV/releases?per_page=30";
+pub const PROJECT: &str = "https://github.com/wangz5940/hongguoTV";
+const RELEASES: &str = "https://api.github.com/repos/wangz5940/hongguoTV/releases?per_page=30";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -288,7 +288,10 @@ mod tests {
         assert_eq!(update.version, "0.5.0");
         assert!(is_project_url(&update.page));
         assert!(!is_project_url(
-            "https://github.com/N3urda/hongguoTV/releases/tag/rust-v0.5.0?x=1"
+            "https://github.com/wangz5940/hongguoTV/releases/tag/rust-v0.5.0?x=1"
+        ));
+        assert!(!is_project_url(
+            "https://github.com/N3urda/hongguoTV/releases/tag/rust-v0.5.0"
         ));
     }
 

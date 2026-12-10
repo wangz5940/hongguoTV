@@ -36,7 +36,10 @@ struct ParsedSearch {
 impl Social {
     pub async fn search(&self, query: &str, page: u32) -> Result<CatalogPage> {
         let query = query.trim();
-        ensure!(!query.is_empty() && query.chars().count() <= 80, "搜索词无效");
+        ensure!(
+            !query.is_empty() && query.chars().count() <= 80,
+            "搜索词无效"
+        );
         ensure!((1..=MAX_SEARCH_PAGES).contains(&page), "搜索页码无效");
 
         let previous = self.take_search_cursor(query, page).await;

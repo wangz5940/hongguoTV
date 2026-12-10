@@ -22,8 +22,8 @@ impl UpdateRoute {
             || official_release.query().is_some()
             || official_release.fragment().is_some()
             || ![
-                "/N3urda/hongguoTV/releases/download/",
-                "/N3urda/hongguoTV/releases/latest/download/",
+                "/wangz5940/hongguoTV/releases/download/",
+                "/wangz5940/hongguoTV/releases/latest/download/",
             ]
             .iter()
             .any(|prefix| {
@@ -55,9 +55,10 @@ mod tests {
 
     #[test]
     fn routes_only_this_projects_release_files_in_the_selected_order() {
-        let direct =
-            Url::parse("https://github.com/N3urda/hongguoTV/releases/download/rust-v0.5.0/app.zip")
-                .unwrap();
+        let direct = Url::parse(
+            "https://github.com/wangz5940/hongguoTV/releases/download/rust-v0.5.1/app.zip",
+        )
+        .unwrap();
         let automatic = UpdateRoute::Automatic.urls(&direct);
         assert_eq!(automatic[0], direct);
         assert_eq!(automatic[1].host_str(), Some("ghfast.top"));
