@@ -87,12 +87,55 @@ function poster(series, eager = false) {
   return frame;
 }
 
+async function copyText(text) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch { /* Fall through to legacy selection copy in restricted webviews. */ }
+  }
+  const area = document.createElement("textarea");
+  area.value = value;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.top = "-9999px";
+  area.style.opacity = "0";
+  document.body.append(area);
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    area.remove();
+  }
+  return ok;
+}
+
+function copyButton(label, text, className = "quiet") {
+  let timer = 0;
+  const item = button(label, async () => {
+    const ok = await copyText(text);
+    item.textContent = ok ? "已复制" : "复制失败";
+    clearTimeout(timer);
+    timer = setTimeout(() => { item.textContent = label; }, 1600);
+  }, className);
+  return item;
+}
+
 function status(message, retry, className = "empty") {
   const panel = node("div", className);
   panel.setAttribute("role", "status");
   const copy = node("div");
   copy.append(node("p", "", message));
-  if (retry) copy.append(button("重试", retry));
+  if (retry) {
+    const actions = node("div", "status-actions");
+    actions.append(button("重试", retry), copyButton("复制提示", message));
+    copy.append(actions);
+  }
   panel.append(copy);
   return panel;
 }
@@ -918,6 +961,7 @@ function renderDetail(detail, selected, position, relatedReady) {
   const favorite = savedAction("favorites", "api/favorite", "收藏", "已收藏");
   const later = savedAction("later", "api/later", "稍后看", "已加入稍后看");
   actions.append(play, favorite, later, cloudFavoriteAction(series.id, state.navigation.signal));
+  actions.append(copyButton("复制剧名", series.title));
   const first = selected || episodes[0];
   if (first) actions.append(officialLink(series, first));
   if (series.description) {

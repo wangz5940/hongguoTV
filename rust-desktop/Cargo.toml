@@ -1,6 +1,6 @@
 [package]
 name = "hongguo-desktop"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.92"
 license = "GPL-3.0-only"
@@ -8,7 +8,7 @@ description = "Hongguo TV desktop client for macOS and Windows"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tao", "dep:wry"]
+desktop = ["dep:tao", "dep:wry", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 
 [dependencies]
 anyhow = "1.0"
@@ -34,6 +34,9 @@ wry = { version = "0.57.3", optional = true, default-features = false, features 
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = ["alloc", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["alloc", "NSString"] }
 security-framework = "3.7"
 
 [profile.release]

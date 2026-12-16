@@ -1185,13 +1185,13 @@ async fn save_series(
         return Err(ApiError::bad_request("剧集编号无效"));
     }
     let series = if change.saved {
-        Some(
-            app.account_site()
-                .await
-                .series(&change.id)
-                .await
-                .map_err(ApiError::upstream)?,
-        )
+        Some(match app.social.series(&change.id).await {
+            Ok(series) => series,
+            Err(primary_err) => match app.account_site().await.series(&change.id).await {
+                Ok(series) => series,
+                Err(_) => return Err(ApiError::upstream(primary_err)),
+            },
+        })
     } else {
         None
     };

@@ -713,17 +713,21 @@ fn with_codec_type(endpoint: &Url, codec: &str) -> Url {
 }
 
 /// Request H.264/AVC from the fallback API by dropping `encode_user_tag`
-/// (which otherwise pins upstream to HEVC/bytevc1) and setting `codec_type=0`.
+/// (which otherwise pins upstream to HEVC/bytevc1) and setting `codec_type=0`
+/// plus `force_codec=h264` (required by animation/comic dramas that ignore `codec_type=0` alone).
 fn with_avc_codec(endpoint: &Url) -> Url {
     let mut url = endpoint.clone();
     let query: Vec<_> = endpoint
         .query_pairs()
-        .filter(|(name, _)| name != "codec_type" && name != "encode_user_tag")
+        .filter(|(name, _)| {
+            name != "codec_type" && name != "encode_user_tag" && name != "force_codec"
+        })
         .collect();
     url.query_pairs_mut()
         .clear()
         .extend_pairs(query)
-        .append_pair("codec_type", "0");
+        .append_pair("codec_type", "0")
+        .append_pair("force_codec", "h264");
     url
 }
 fn registration_payload(now: u64) -> Value {
@@ -1294,7 +1298,7 @@ mod tests {
     #[test]
     fn avc_fallback_url_strips_encode_user_tag_and_sets_codec_type_zero() {
         let endpoint = Url::parse(
-            "https://v.example/video/openapi/v1/?action=GetPlayInfo&codec_type=3&encode_user_tag=foo_hevc&video_id=123",
+            "https://v.example/video/openapi/v1/?action=GetPlayInfo&codec_type=3&force_codec=h265&encode_user_tag=foo_hevc&video_id=123",
         )
         .unwrap();
         let rewritten = with_avc_codec(&endpoint);
@@ -1302,6 +1306,7 @@ mod tests {
         assert_eq!(pairs.get("action").map(String::as_str), Some("GetPlayInfo"));
         assert_eq!(pairs.get("video_id").map(String::as_str), Some("123"));
         assert_eq!(pairs.get("codec_type").map(String::as_str), Some("0"));
+        assert_eq!(pairs.get("force_codec").map(String::as_str), Some("h264"));
         assert!(!pairs.contains_key("encode_user_tag"));
     }
 

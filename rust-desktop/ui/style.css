@@ -247,8 +247,11 @@ h2 { font-size: 20px; line-height: 1.35; font-weight: 700; }
 .search input::placeholder, .episode-jump input::placeholder { color: var(--muted); }
 .result-heading { margin-bottom: 16px; }
 .paging { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 24px; color: var(--muted); }
-.empty { display: grid; place-items: center; min-height: 136px; padding: 22px; color: var(--muted); background: var(--surface); border-radius: var(--radius); text-align: center; }
+.empty { display: grid; place-items: center; min-height: 136px; padding: 22px; color: var(--muted); background: var(--surface); border-radius: var(--radius); text-align: center; user-select: text; -webkit-user-select: text; }
 .empty button { margin-top: 10px; background: var(--raised); }
+.status-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 10px; }
+.status-actions button { margin-top: 0; }
+.detail-copy, .review, .watch-status, .settings-row { user-select: text; -webkit-user-select: text; }
 
 .detail-page { max-width: 1430px; }
 .detail-page .page-heading h1 { font-size: clamp(20px, 2.8vw, 27px); }

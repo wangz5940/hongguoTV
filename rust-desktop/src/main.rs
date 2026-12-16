@@ -138,8 +138,11 @@ fn desktop(
     let webview_error = "无法启动系统 WebView2，请确认已安装 Microsoft Edge WebView2 运行时";
     #[cfg(not(target_os = "windows"))]
     let webview_error = "无法启动系统 WebView";
+    #[cfg(target_os = "macos")]
+    install_macos_menu();
     let webview = builder
         .with_background_color((17, 19, 23, 255))
+        .with_clipboard(true)
         .with_url(&server.url)
         .with_navigation_handler(move |url| url.starts_with(&scope))
         .with_ipc_handler(move |request| {
@@ -204,6 +207,77 @@ fn desktop(
             }
         }
     })
+}
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+fn install_macos_menu() {
+    use objc2::{MainThreadMarker, runtime::Sel, sel};
+    use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let menubar = NSMenu::new(mtm);
+
+    // Application menu (Hide Cmd+H, Quit Cmd+Q).
+    let app_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("hongguoTV"));
+    // Standard AppKit responder selectors for hide: and terminate:.
+    let hide_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str("隐藏 hongguoTV"),
+            Some(sel!(hide:)),
+            &NSString::from_str("h"),
+        )
+    };
+    app_menu.addItem(&hide_item);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let quit_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str("退出 hongguoTV"),
+            Some(sel!(terminate:)),
+            &NSString::from_str("q"),
+        )
+    };
+    app_menu.addItem(&quit_item);
+    app_item.setSubmenu(Some(&app_menu));
+    menubar.addItem(&app_item);
+
+    // Edit menu so WKWebView receives Cmd+C/V/X/A/Z clipboard and editing shortcuts.
+    let edit_item = NSMenuItem::new(mtm);
+    let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("编辑"));
+    let add_edit = |title: &str, action: Sel, key: &str, shift: bool| {
+        // Standard NSResponder editing selectors handled by the active WKWebView.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+        if shift {
+            item.setKeyEquivalentModifierMask(
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            );
+        }
+        edit_menu.addItem(&item);
+    };
+    add_edit("撤销", sel!(undo:), "z", false);
+    add_edit("重做", sel!(redo:), "z", true);
+    edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_edit("剪切", sel!(cut:), "x", false);
+    add_edit("拷贝", sel!(copy:), "c", false);
+    add_edit("粘贴", sel!(paste:), "v", false);
+    add_edit("全选", sel!(selectAll:), "a", false);
+    edit_item.setSubmenu(Some(&edit_menu));
+    menubar.addItem(&edit_item);
+
+    app.setMainMenu(Some(&menubar));
 }
 
 #[cfg(all(feature = "desktop", any(target_os = "macos", target_os = "windows")))]

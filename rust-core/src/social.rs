@@ -28,6 +28,8 @@ use crate::{
 
 #[path = "cloud_library.rs"]
 mod cloud_library;
+#[path = "detail.rs"]
+mod detail;
 #[path = "discovery.rs"]
 mod discovery;
 pub use discovery::{DiscoveryCursor, DiscoveryGroup, valid_discovery_filters};

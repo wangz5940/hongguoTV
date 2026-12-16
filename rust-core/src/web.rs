@@ -286,19 +286,28 @@ impl Site {
         Ok(build_detail(&page, series, ids, false))
     }
 
-    /// Read the complete directory for registered playback, keeping the site's title and artwork.
+    /// Read the complete directory for registered playback.
+    /// Prefer the signed App detail API because the public website detail page
+    /// frequently returns an anti-bot challenge; fall back to the website if needed.
     #[cfg(feature = "registered")]
     pub async fn full_detail(&self, id: &str, social: &crate::social::Social) -> Result<Detail> {
-        let (page, series) = self.detail_page(id).await?;
-        let source = &page["seriesDetail"];
-        let expected = number(&source["episode_cnt"])
-            .max(number(&source["series_episode_info"]["episode_cnt"]))
-            .unwrap_or_default();
-        let ids = match web_episode_ids(source, expected) {
-            Some(ids) => ids,
-            None => social.episode_directory(id, expected).await?,
-        };
-        Ok(build_detail(&page, series, ids, true))
+        match social.detail(id).await {
+            Ok(detail) => Ok(detail),
+            Err(primary_err) => {
+                let Ok((page, series)) = self.detail_page(id).await else {
+                    return Err(primary_err);
+                };
+                let source = &page["seriesDetail"];
+                let expected = number(&source["episode_cnt"])
+                    .max(number(&source["series_episode_info"]["episode_cnt"]))
+                    .unwrap_or_default();
+                let ids = match web_episode_ids(source, expected) {
+                    Some(ids) => ids,
+                    None => social.episode_directory(id, expected).await?,
+                };
+                Ok(build_detail(&page, series, ids, true))
+            }
+        }
     }
 
     async fn detail_page(&self, id: &str) -> Result<(Value, Series)> {
