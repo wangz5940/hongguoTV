@@ -43,35 +43,85 @@ fn run() -> Result<()> {
     }
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "hongguo-desktop [--serve | --disable-gpu | --version]\n             --serve        仅启动本机服务，用于开发和验证\n             --disable-gpu  在 Windows 上禁用 WebView2 硬件加速（用于排查窗口黑屏）"
+            "hongguo-desktop [--serve] [--listen <ADDR>] [--disable-gpu] [--version]\n             --serve          仅启动 Web 服务，不打开桌面窗口\n             --listen <ADDR>  指定监听地址并以根路径提供 Web 服务（如 0.0.0.0:7701）\n             --disable-gpu    在 Windows 上禁用 WebView2 硬件加速（用于排查窗口黑屏）"
         );
         return Ok(());
     }
     let mut serve = false;
+    let mut listen_arg: Option<String> = None;
     let mut disable_gpu = std::env::var("HONGGUO_DISABLE_GPU")
         .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "TRUE"));
-    for arg in &args {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--serve" => serve = true,
             "--disable-gpu" => disable_gpu = true,
-            _ => anyhow::bail!("未知参数，请使用 --help"),
+            "--listen" => {
+                let value = iter
+                    .next()
+                    .context("--listen 需要指定监听地址，例如 0.0.0.0:7701")?;
+                listen_arg = Some(value.clone());
+                serve = true;
+            }
+            _ => {
+                if let Some(value) = arg.strip_prefix("--listen=") {
+                    if value.trim().is_empty() {
+                        anyhow::bail!("--listen 需要指定监听地址，例如 0.0.0.0:7701");
+                    }
+                    listen_arg = Some(value.to_owned());
+                    serve = true;
+                } else {
+                    anyhow::bail!("未知参数，请使用 --help");
+                }
+            }
         }
     }
+    if listen_arg.is_none() && serve {
+        listen_arg = std::env::var("HONGGUO_LISTEN")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+    }
+    let listen = listen_arg
+        .map(|value| {
+            value
+                .parse::<std::net::SocketAddr>()
+                .with_context(|| format!("监听地址无效：{value}（请使用如 0.0.0.0:7701 的格式）"))
+        })
+        .transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("无法启动异步运行时")?;
     let data_dir = library::data_directory()?;
-    let server = runtime.block_on(server::start(&data_dir))?;
+    let server = match listen {
+        Some(addr) => runtime.block_on(server::start_with_listen(&data_dir, addr))?,
+        None => runtime.block_on(server::start(&data_dir))?,
+    };
     if serve {
         println!("{}", server.url);
-        runtime
-            .block_on(tokio::signal::ctrl_c())
-            .context("等待退出信号失败")?;
+        runtime.block_on(wait_for_shutdown())?;
     } else {
         desktop(runtime, server, data_dir, disable_gpu)?;
     }
     Ok(())
+}
+
+async fn wait_for_shutdown() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).context("注册 SIGTERM 信号失败")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res.context("等待退出信号失败")?,
+            _ = terminate.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.context("等待退出信号失败")
+    }
 }
 
 #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos")))]

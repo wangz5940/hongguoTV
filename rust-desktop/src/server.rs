@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -217,15 +217,33 @@ impl Drop for RunningServer {
     }
 }
 
+#[derive(Clone)]
+enum GuardMode {
+    Desktop { authority: String, origin: String },
+    Listen,
+}
+
+fn index_html() -> Response {
+    asset(
+        "text/html; charset=utf-8",
+        include_bytes!("../ui/index.html"),
+    )
+}
+
 pub async fn start(data_dir: &Path) -> Result<RunningServer> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    start_internal(data_dir, None).await
+}
+
+pub async fn start_with_listen(data_dir: &Path, listen: SocketAddr) -> Result<RunningServer> {
+    start_internal(data_dir, Some(listen)).await
+}
+
+async fn start_internal(data_dir: &Path, listen: Option<SocketAddr>) -> Result<RunningServer> {
+    let bind_addr = listen.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let listener = TcpListener::bind(bind_addr)
         .await
-        .context("无法启动桌面播放服务")?;
-    let authority = listener.local_addr()?.to_string();
-    let origin = format!("http://{authority}");
-    let route = format!("/{}", Uuid::new_v4().simple());
-    let scope = format!("{origin}{route}/");
-    let url = format!("{scope}index.html");
+        .context("无法启动播放服务")?;
+    let bound = listener.local_addr()?.to_string();
     let sources = std::env::var_os("HONGGUO_PLAYBACK_MANIFEST")
         .map(|path| AuthorizedSources::load(Path::new(&path)))
         .transpose()?
@@ -258,15 +276,8 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
     let account = app.account.clone();
     tokio::spawn(async move { account.restore().await });
     let routes = Router::new()
-        .route(
-            "/index.html",
-            get(|| async {
-                asset(
-                    "text/html; charset=utf-8",
-                    include_bytes!("../ui/index.html"),
-                )
-            }),
-        )
+        .route("/", get(|| async { index_html() }))
+        .route("/index.html", get(|| async { index_html() }))
         .route(
             "/danmaku.js",
             get(|| async {
@@ -398,13 +409,29 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
         .route("/media/{token}/fmp4/init", get(fmp4_init))
         .route("/media/{token}/fmp4/segment/{index}", get(fmp4_segment))
         .with_state(app);
-    let router = Router::new()
-        .nest(&route, routes)
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
-            let authority = authority.clone();
-            let origin = origin.clone();
-            async move { guard(request, next, &authority, &origin).await }
+    let (url, router) = if listen.is_some() {
+        let mode = GuardMode::Listen;
+        let router = routes.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let mode = mode.clone();
+            async move { guard(request, next, &mode).await }
         }));
+        (format!("http://{bound}/"), router)
+    } else {
+        let origin = format!("http://{bound}");
+        let route = format!("/{}", Uuid::new_v4().simple());
+        let url = format!("{origin}{route}/index.html");
+        let mode = GuardMode::Desktop {
+            authority: bound,
+            origin,
+        };
+        let router = Router::new()
+            .nest(&route, routes)
+            .layer(middleware::from_fn(move |request: Request, next: Next| {
+                let mode = mode.clone();
+                async move { guard(request, next, &mode).await }
+            }));
+        (url, router)
+    };
     let task = tokio::spawn(async move {
         if axum::serve(listener, router).await.is_err() {
             eprintln!("桌面播放服务已停止");
@@ -417,16 +444,73 @@ pub async fn start(data_dir: &Path) -> Result<RunningServer> {
     })
 }
 
-async fn guard(request: Request, next: Next, authority: &str, origin: &str) -> Response {
-    let headers = request.headers();
-    if headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        != Some(authority)
-        || headers
-            .get(header::ORIGIN)
-            .is_some_and(|value| value.as_bytes() != origin.as_bytes())
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|ch| ch.is_ascii_whitespace() || matches!(ch, '/' | '?' | '#' | '@'))
     {
+        return false;
+    }
+    let Ok(origin_url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(origin_url.scheme(), "http" | "https")
+        || !origin_url.username().is_empty()
+        || origin_url.password().is_some()
+        || origin_url.path() != "/"
+        || origin_url.query().is_some()
+        || origin_url.fragment().is_some()
+    {
+        return false;
+    }
+    let Ok(host_url) = reqwest::Url::parse(&format!("{}://{host}", origin_url.scheme())) else {
+        return false;
+    };
+    if !host_url.username().is_empty()
+        || host_url.password().is_some()
+        || host_url.path() != "/"
+        || host_url.query().is_some()
+        || host_url.fragment().is_some()
+    {
+        return false;
+    }
+    origin_url.host_str().is_some()
+        && origin_url.host_str() == host_url.host_str()
+        && origin_url.port_or_known_default() == host_url.port_or_known_default()
+}
+
+async fn guard(request: Request, next: Next, mode: &GuardMode) -> Response {
+    let headers = request.headers();
+    let allowed = match mode {
+        GuardMode::Desktop { authority, origin } => {
+            headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                == Some(authority.as_str())
+                && headers
+                    .get(header::ORIGIN)
+                    .is_none_or(|value| value.as_bytes() == origin.as_bytes())
+        }
+        GuardMode::Listen => {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match host {
+                Some(host) => headers.get(header::ORIGIN).is_none_or(|value| {
+                    value
+                        .to_str()
+                        .ok()
+                        .is_some_and(|origin| origin_matches_host(origin, host))
+                }),
+                None => false,
+            }
+        }
+    };
+    if !allowed {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut response = next.run(request).await;
@@ -1848,4 +1932,71 @@ async fn fmp4_segment(
         Body::from(bytes),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_origin_validation_matches_host_and_rejects_cross_origin() {
+        assert!(origin_matches_host(
+            "http://101.96.229.102:7701",
+            "101.96.229.102:7701"
+        ));
+        assert!(origin_matches_host(
+            "https://tv.example.com",
+            "tv.example.com"
+        ));
+        assert!(origin_matches_host(
+            "https://tv.example.com",
+            "tv.example.com:443"
+        ));
+        assert!(origin_matches_host("http://[::1]:7701", "[::1]:7701"));
+        assert!(!origin_matches_host(
+            "http://101.96.229.102:7702",
+            "101.96.229.102:7701"
+        ));
+        assert!(!origin_matches_host(
+            "https://evil.example",
+            "101.96.229.102:7701"
+        ));
+        assert!(!origin_matches_host("null", "101.96.229.102:7701"));
+        assert!(!origin_matches_host(
+            "http://101.96.229.102:7701",
+            "evil@101.96.229.102:7701"
+        ));
+    }
+
+    #[tokio::test]
+    async fn listen_mode_serves_root_and_enforces_same_origin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_with_listen(dir.path(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("listen server starts");
+        assert!(server.url.ends_with('/'));
+
+        let client = reqwest::Client::new();
+        let root = client.get(&server.url).send().await.expect("root request");
+        assert_eq!(root.status(), StatusCode::OK);
+        let html = root.text().await.expect("root html");
+        assert!(html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>"));
+
+        let origin = server.url.trim_end_matches('/');
+        let app = client
+            .get(format!("{}api/app", server.url))
+            .header(header::ORIGIN, origin)
+            .send()
+            .await
+            .expect("same-origin api/app");
+        assert_eq!(app.status(), StatusCode::OK);
+
+        let blocked = client
+            .get(format!("{}api/app", server.url))
+            .header(header::ORIGIN, "https://evil.example")
+            .send()
+            .await
+            .expect("cross-origin api/app");
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    }
 }

@@ -1476,6 +1476,7 @@ function showPlaybackEpisodes(view, history) {
 }
 
 function toggleEpisodes(view, open, restoreFocus = false) {
+  const wasOpen = !view.panel.hidden;
   if (open) {
     toggleMore(view, false);
     toggleComments(view, false);
@@ -1490,7 +1491,7 @@ function toggleEpisodes(view, open, restoreFocus = false) {
     view.panel.replaceChildren();
     if (restoreFocus) view.menu.focus({ preventScroll: true });
   }
-  showControls();
+  if (open || wasOpen) showControls();
 }
 
 function syncWatchDrawer(view) {
@@ -1498,8 +1499,19 @@ function syncWatchDrawer(view) {
   view.drawer.dataset.mode = view.panel.hidden ? "comments" : "episodes";
 }
 
+function fullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function fullscreenSupported() {
+  return Boolean(
+    (document.fullscreenEnabled && watch.requestFullscreen) ||
+    (document.webkitFullscreenEnabled && watch.webkitRequestFullscreen),
+  );
+}
+
 function playerFullscreen() {
-  return watch.hasAttribute("data-fullscreen") || document.fullscreenElement === watch;
+  return watch.hasAttribute("data-fullscreen") || fullscreenElement() === watch;
 }
 
 function syncFullscreen(view) {
@@ -1521,8 +1533,14 @@ async function toggleFullscreen(view) {
     return;
   }
   try {
-    if (full) await document.exitFullscreen();
-    else await watch.requestFullscreen();
+    if (full) {
+      if (document.exitFullscreen) await document.exitFullscreen();
+      else if (document.webkitExitFullscreen) await document.webkitExitFullscreen();
+    } else if (watch.requestFullscreen) {
+      await watch.requestFullscreen();
+    } else if (watch.webkitRequestFullscreen) {
+      await watch.webkitRequestFullscreen();
+    }
   } catch {
     if (view?.fullscreen) view.fullscreen.hidden = true;
   }
@@ -1548,6 +1566,7 @@ function showControls(event) {
 }
 
 function toggleMore(view, open, restoreFocus = false) {
+  const wasOpen = !view.more.hidden;
   if (open) {
     toggleEpisodes(view, false);
     toggleComments(view, false);
@@ -1556,17 +1575,18 @@ function toggleMore(view, open, restoreFocus = false) {
   view.moreButton.setAttribute("aria-expanded", String(open));
   if (open) view.more.querySelector("select")?.focus({ preventScroll: true });
   else if (restoreFocus) view.moreButton.focus({ preventScroll: true });
-  showControls();
+  if (open || wasOpen) showControls();
 }
 
 async function toggleComments(view, open, restoreFocus = false) {
+  const wasOpen = !view.comments.hidden;
   view.commentRequest?.abort();
   view.comments.hidden = !open;
   syncWatchDrawer(view);
   view.commentsButton.setAttribute("aria-expanded", String(open));
   if (!open) {
     if (restoreFocus) view.commentsButton.focus({ preventScroll: true });
-    showControls();
+    if (wasOpen) showControls();
     return;
   }
   toggleEpisodes(view, false);
@@ -1859,7 +1879,7 @@ function createPlayer(detail, feed) {
   view.danmakuNote.setAttribute("role", "status");
   view.danmakuNote.hidden = true;
   settings.append(view.menu, speed, danmaku, view.commentsButton, view.quality, view.moreButton);
-  if (window.ipc?.postMessage || (document.fullscreenEnabled && watch.requestFullscreen)) {
+  if (window.ipc?.postMessage || fullscreenSupported()) {
     view.fullscreen = playbackButton("全屏", "fullscreen", () => toggleFullscreen(view));
     settings.append(view.fullscreen);
   }
@@ -2033,19 +2053,34 @@ async function continueSeason(session) {
   const { view } = session;
   const canContinue = () => state.playing === session && !view.seasonCancelled && !view.sleepStopped &&
     state.preferences.auto_next && state.preferences.season_autoplay;
-  if (!canContinue()) return;
+  if (!canContinue()) {
+    if (state.playing === session) showControls();
+    return;
+  }
   const controller = session.seasonRequest;
   const work = await session.seasonCheck;
-  if (!work || !controller || !canContinue()) return;
+  if (!work || !controller || !canContinue()) {
+    if (state.playing === session) showControls();
+    return;
+  }
   try {
     const detail = await request(`api/detail/${work.series.id}`, { signal: controller.signal });
-    if (controller.signal.aborted || !canContinue()) return;
+    if (controller.signal.aborted || !canContinue()) {
+      if (state.playing === session) showControls();
+      return;
+    }
     const first = detail.episodes[0];
-    if (!first?.full || !first.available) return;
+    if (!first?.full || !first.available) {
+      if (state.playing === session) showControls();
+      return;
+    }
     state.detail = detail;
     openPlayer(first);
   } catch {
-    if (!controller.signal.aborted && canContinue()) view.episodeLabel.textContent = "下一季暂时无法打开";
+    if (!controller.signal.aborted && canContinue()) {
+      view.episodeLabel.textContent = "下一季暂时无法打开";
+      showControls();
+    }
   } finally {
     if (state.playing === session) view.seasonBanner.hidden = true;
   }
@@ -2238,6 +2273,7 @@ async function openPlayer(episode, position = 0, prepared, feed) {
   syncControls(view);
   if (focusStage || document.activeElement?.disabled) view.stage.focus({ preventScroll: true });
   if (!episode?.available) {
+    showControls();
     view.stage.replaceChildren(status(episode ? "本集暂无可播放的来源" : "这部剧暂无可播放的分集", null, "watch-status"));
     return;
   }
@@ -2304,7 +2340,10 @@ async function openPlayer(episode, position = 0, prepared, feed) {
         syncControls(view, video);
         if (event === "play" || event === "pause") {
           if (!video.error && !session.mseSwitching) session.wantsPlayback = event === "play";
-          showControls();
+          if (!session.mseSwitching && !(event === "pause" && video.ended) &&
+              (event === "pause" || !playerFullscreen() || watch.dataset.idle !== "true")) {
+            showControls();
+          }
         }
         if (event === "seeked") session.lastClock = video.currentTime * 1000;
         if (event === "timeupdate" && !video.seeking) {
@@ -2327,7 +2366,6 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     video.addEventListener("ended", () => {
       if (state.playing !== session) return;
       syncControls(view, video);
-      showControls();
       savePosition(session, true, true);
       if (view.episodesLeft > 0 && --view.episodesLeft === 0) {
         stopForSleep(view);
@@ -2335,7 +2373,10 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       }
       const next = detail.episodes[view.index + 1];
       const sameScope = next?.full === (playback.scope === "full");
-      if (view.sleepStopped || !state.preferences.auto_next || !view.panel.hidden || !view.more.hidden || !view.comments.hidden) return;
+      if (view.sleepStopped || !state.preferences.auto_next || !view.panel.hidden || !view.more.hidden || !view.comments.hidden) {
+        showControls();
+        return;
+      }
       if (next?.available && sameScope) {
         let ready = null;
         if (session.nextPreload?.episodeId === next.id && session.nextPreload.prepared) {
@@ -2349,11 +2390,14 @@ async function openPlayer(episode, position = 0, prepared, feed) {
           }
         }
         openPlayer(next, 0, ready);
+        return;
       }
-      else if (!next && state.preferences.season_autoplay) {
+      if (!next && state.preferences.season_autoplay) {
         offerNextSeason(session);
         continueSeason(session);
+        return;
       }
+      showControls();
     });
     video.addEventListener("error", () => { if (!session.mseSwitching) recoverVideo(session, episode); });
     if (video.parentElement === view.stage) {
@@ -2384,17 +2428,18 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       video.defaultPlaybackRate = view.rate;
       video.playbackRate = view.rate;
       syncControls(view, video);
-      if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; });
+      if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; showControls(); });
     } else if (shouldUseHighSpeedMse(view.rate) && !session.mseFailed) {
       activateHighSpeedMse(session, position / 1000, session.wantsPlayback);
       syncControls(view, video);
     } else {
       if (!prepared?.candidate) video.src = `media/${playback.token}`;
       syncControls(view, video);
-      if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; });
+      if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; showControls(); });
     }
   } catch (error) {
     if (controller.signal.aborted) return;
+    showControls();
     view.stage.replaceChildren(status(error.message, error.status === 404 ? null : () => openPlayer(episode, position), "watch-status"));
   }
 }
@@ -2448,12 +2493,14 @@ document.addEventListener("keydown", (event) => {
 
   }
 });
-document.addEventListener("fullscreenchange", () => {
+function onFullscreenChange() {
   // 浏览器预览走页面全屏时，同样用属性驱动播放器布局。
-  if (!window.ipc?.postMessage) watch.toggleAttribute("data-fullscreen", document.fullscreenElement === watch);
+  if (!window.ipc?.postMessage) watch.toggleAttribute("data-fullscreen", fullscreenElement() === watch);
   syncFullscreen(state.player);
   showControls();
-});
+}
+document.addEventListener("fullscreenchange", onFullscreenChange);
+document.addEventListener("webkitfullscreenchange", onFullscreenChange);
 window.addEventListener("hongguo:fullscreenchange", event => {
   if (typeof event.detail !== "boolean") return;
   watch.toggleAttribute("data-fullscreen", event.detail);

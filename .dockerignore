@@ -1,0 +1,9 @@
+*
+!rust-core
+!rust-core/**
+!rust-desktop
+!rust-desktop/**
+!assets/brand/logo-pixel.png
+!kotlin-tv/app/src/main/res/drawable-nodpi/brand_mark.png
+rust-core/target
+rust-desktop/target
