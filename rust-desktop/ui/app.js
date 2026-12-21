@@ -1147,7 +1147,20 @@ function release(token) {
   return request(`api/play/${token}`, { method: "DELETE", keepalive: true, signal: AbortSignal.timeout(3500) }).catch(() => {});
 }
 
-function stopPlayback() {
+function discardPreparedCandidate(prepared) {
+  if (!prepared) return;
+  prepared.mse?.destroy();
+  prepared.mse = null;
+  if (prepared.candidate) {
+    prepared.candidate.pause();
+    prepared.candidate.removeAttribute("src");
+    prepared.candidate.load();
+    prepared.candidate.remove();
+    prepared.candidate = null;
+  }
+}
+
+function stopPlayback(options = {}) {
   state.prepare?.abort();
   state.prepare = null;
   state.player?.qualityChange?.abort();
@@ -1155,6 +1168,7 @@ function stopPlayback() {
   state.playing = null;
   if (session) {
     discardNextPreload(session);
+    session.events?.abort();
     session.mse?.destroy();
     session.mse = null;
     session.danmaku?.destroy();
@@ -1163,9 +1177,12 @@ function stopPlayback() {
     clearTimeout(session.recoveryTimer);
     clearTimeout(session.frameTimer);
     savePosition(session, session.video.ended, true);
-    session.video.pause();
-    session.video.removeAttribute("src");
-    session.video.load();
+    const keepPip = Boolean(options.preservePipVideo) && isVideoInPip(session.video);
+    if (!session.video.paused) session.video.pause();
+    if (!keepPip) {
+      session.video.removeAttribute("src");
+      session.video.load();
+    }
     state.stopping = session.queue.then(() => release(session.token));
   }
   return state.stopping;
@@ -1193,7 +1210,7 @@ function fallbackFromMse(session, handle, fallbackSeconds, autoplay) {
       video.play().catch(() => { session.wantsPlayback = false; });
     }
   };
-  video.addEventListener("loadedmetadata", restore, { once: true });
+  video.addEventListener("loadedmetadata", restore, { once: true, signal: session.events?.signal });
 }
 
 function activateHighSpeedMse(session, startSeconds, autoplay) {
@@ -1347,13 +1364,21 @@ function maybePrepareNextEpisode(session) {
 }
 
 function leavePlayer() {
+  const activeVideo = state.playing?.video;
   const stopped = stopPlayback();
+  clearMediaSession();
   if (state.player) {
     state.player.commentRequest?.abort();
     clearTimeout(state.player.hideTimer);
     clearTimeout(state.player.sleepTimer);
     clearInterval(state.player.clockTimer);
     if (playerFullscreen()) toggleFullscreen(state.player);
+    if (nativeMiniSupported() && watch.hasAttribute("data-mini")) {
+      watch.toggleAttribute("data-mini", false);
+      window.ipc.postMessage(JSON.stringify({ type: "mini", value: false }));
+    } else if (isVideoInPip(activeVideo) || document.pictureInPictureElement) {
+      exitBrowserPip(activeVideo);
+    }
     state.player = null;
     watch.hidden = true;
     watch.replaceChildren();
@@ -1514,6 +1539,45 @@ function playerFullscreen() {
   return watch.hasAttribute("data-fullscreen") || fullscreenElement() === watch;
 }
 
+function nativeMiniSupported() {
+  return Boolean(window.ipc?.postMessage);
+}
+
+function videoPipSupported(video) {
+  if (video) {
+    if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === "function" && !video.disablePictureInPicture) {
+      return true;
+    }
+    if (typeof video.webkitSupportsPresentationMode === "function" && video.webkitSupportsPresentationMode("picture-in-picture")) {
+      return true;
+    }
+    return false;
+  }
+  return Boolean(
+    document.pictureInPictureEnabled ||
+    (typeof HTMLVideoElement !== "undefined" && typeof HTMLVideoElement.prototype?.webkitSetPresentationMode === "function"),
+  );
+}
+
+function miniSupported() {
+  return nativeMiniSupported() || videoPipSupported();
+}
+
+function isVideoInPip(video) {
+  if (!video) return false;
+  if (document.pictureInPictureElement === video) return true;
+  return video.webkitPresentationMode === "picture-in-picture";
+}
+
+function playerMini() {
+  if (nativeMiniSupported()) return watch.hasAttribute("data-mini");
+  return isVideoInPip(state.playing?.video);
+}
+
+function playerOverlay() {
+  return playerFullscreen() || watch.hasAttribute("data-mini");
+}
+
 function syncFullscreen(view) {
   const control = view?.fullscreen;
   if (!control) return;
@@ -1522,10 +1586,120 @@ function syncFullscreen(view) {
   control.setAttribute("aria-pressed", String(full));
 }
 
+function syncPip(view) {
+  const control = view?.pip;
+  if (!control) return;
+  const active = playerMini();
+  setPlaybackIcon(control, active ? "退出小窗" : "小窗播放", active ? "pipExit" : "pip");
+  control.setAttribute("aria-pressed", String(active));
+}
+
+async function exitBrowserPip(video = state.playing?.video) {
+  try {
+    if (document.pictureInPictureElement && document.exitPictureInPicture) {
+      await document.exitPictureInPicture();
+    } else if (video?.webkitPresentationMode === "picture-in-picture" && typeof video.webkitSetPresentationMode === "function") {
+      video.webkitSetPresentationMode("inline");
+    }
+  } catch {
+    // Ignore best-effort exit failures.
+  }
+}
+
+async function togglePip(view) {
+  if (!view) return;
+  const active = playerMini();
+  if (nativeMiniSupported()) {
+    const next = !active;
+    if (next) {
+      if (view.panel && !view.panel.hidden) toggleEpisodes(view, false);
+      if (view.more && !view.more.hidden) toggleMore(view, false);
+      if (view.comments && !view.comments.hidden) toggleComments(view, false);
+      watch.toggleAttribute("data-fullscreen", false);
+      syncFullscreen(view);
+    }
+    const video = state.playing?.video;
+    const portrait = video && video.videoWidth > 0 && video.videoHeight > 0
+      ? video.videoHeight >= video.videoWidth
+      : true;
+    watch.toggleAttribute("data-mini", next);
+    window.ipc.postMessage(JSON.stringify({ type: "mini", value: next, portrait }));
+    syncPip(view);
+    showControls();
+    return;
+  }
+  const video = state.playing?.video;
+  if (active) {
+    await exitBrowserPip(video);
+    syncPip(view);
+    return;
+  }
+  if (!video) return;
+  if (playerFullscreen()) await toggleFullscreen(view);
+  try {
+    if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === "function") {
+      await video.requestPictureInPicture();
+    } else if (typeof video.webkitSupportsPresentationMode === "function" &&
+        video.webkitSupportsPresentationMode("picture-in-picture") &&
+        typeof video.webkitSetPresentationMode === "function") {
+      video.webkitSetPresentationMode("picture-in-picture");
+    } else {
+      if (view.episodeLabel) view.episodeLabel.textContent = "当前浏览器暂不支持画中画小窗";
+      return;
+    }
+    syncPip(view);
+  } catch (error) {
+    if (view.episodeLabel) {
+      view.episodeLabel.textContent = error?.name === "NotSupportedError"
+        ? "当前浏览器暂不支持画中画小窗"
+        : "视频加载完成后可开启小窗播放";
+    }
+  }
+}
+
+function syncMediaSession(view, episode) {
+  const ms = navigator.mediaSession;
+  if (!ms) return;
+  try {
+    if (typeof MediaMetadata === "function") {
+      ms.metadata = new MediaMetadata({
+        title: episode ? `第 ${episode.number} 集 · ${view.detail.series.title}` : view.detail.series.title,
+        artist: "hongguoTV",
+      });
+    }
+    ms.setActionHandler("play", () => { if (state.playing?.video?.paused) toggleVideo(); });
+    ms.setActionHandler("pause", () => { if (state.playing?.video && !state.playing.video.paused) toggleVideo(); });
+    ms.setActionHandler("previoustrack", () => {
+      if (!state.player) return;
+      if (state.player.feed) shiftFeed(state.player, -1);
+      else shiftEpisode(-1);
+    });
+    ms.setActionHandler("nexttrack", () => {
+      if (!state.player) return;
+      if (state.player.feed) shiftFeed(state.player, 1);
+      else shiftEpisode(1);
+    });
+  } catch {
+    // Ignore unsupported MediaSession actions.
+  }
+}
+
+function clearMediaSession() {
+  const ms = navigator.mediaSession;
+  if (!ms) return;
+  for (const action of ["play", "pause", "previoustrack", "nexttrack"]) {
+    try { ms.setActionHandler(action, null); } catch {}
+  }
+}
+
 async function toggleFullscreen(view) {
   const full = playerFullscreen();
   // 桌面端交给原生窗口进入全屏，浏览器预览回退到页面全屏。
   if (window.ipc?.postMessage) {
+    if (!full && watch.hasAttribute("data-mini")) {
+      watch.toggleAttribute("data-mini", false);
+      syncPip(view);
+    }
     watch.toggleAttribute("data-fullscreen", !full);
     window.ipc.postMessage(JSON.stringify({ type: "fullscreen", value: !full }));
     syncFullscreen(view);
@@ -1536,10 +1710,10 @@ async function toggleFullscreen(view) {
     if (full) {
       if (document.exitFullscreen) await document.exitFullscreen();
       else if (document.webkitExitFullscreen) await document.webkitExitFullscreen();
-    } else if (watch.requestFullscreen) {
-      await watch.requestFullscreen();
-    } else if (watch.webkitRequestFullscreen) {
-      await watch.webkitRequestFullscreen();
+    } else {
+      if (isVideoInPip(state.playing?.video)) await exitBrowserPip(state.playing.video);
+      if (watch.requestFullscreen) await watch.requestFullscreen();
+      else if (watch.webkitRequestFullscreen) await watch.webkitRequestFullscreen();
     }
   } catch {
     if (view?.fullscreen) view.fullscreen.hidden = true;
@@ -1554,9 +1728,9 @@ function showControls(event) {
   delete watch.dataset.idle;
   clearTimeout(view.hideTimer);
   const video = state.playing?.video;
-  if (!playerFullscreen() || !video || video.paused || video.ended || !view.drawer.hidden || !view.more.hidden) return;
+  if (!playerOverlay() || !video || video.paused || video.ended || !view.drawer.hidden || !view.more.hidden) return;
   view.hideTimer = setTimeout(() => {
-    if (state.player !== view || state.playing?.video !== video || !playerFullscreen() ||
+    if (state.player !== view || state.playing?.video !== video || !playerOverlay() ||
         video.paused || video.ended || view.scrubbing || !view.drawer.hidden || !view.more.hidden ||
         watch.querySelector(".watch-header:hover, .watch-footer:hover") ||
         view.keyboardControls && watch.querySelector(".watch-header:focus-within, .watch-footer:focus-within")) return;
@@ -1699,6 +1873,8 @@ const playbackGlyphs = {
   detail: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18Zm0 8v5m0-8v.1",
   fullscreen: "M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6",
   windowed: "M9 3v6H3m12-6v6h6m0 6h-6v6m-6 0v-6H3",
+  pip: "M3 5h18a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z M12 11h7v5h-7Z",
+  pipExit: "M3 5h18a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z M14 14l-5-5m0 4V9h4",
   sound: "M3 9h4l5-4v14l-5-4H3Zm12 0a4 4 0 0 1 0 6m3-8a7 7 0 0 1 0 10",
   muted: "M3 9h4l5-4v14l-5-4H3Zm13 1 5 5m0-5-5 5",
 };
@@ -1746,7 +1922,7 @@ function createPlayer(detail, feed) {
     }
     filters.value = feed.category;
     filters.addEventListener("change", () => selectFeedCategory(filters.value));
-    header.append(filters, playbackButton("剧集详情", "detail", () => openDetail(view.detail.series.id), "quiet"));
+    header.append(filters, playbackButton("剧集详情", "detail", () => openDetail(view.detail.series.id), "quiet watch-detail-btn"));
   }
   view.stage = namedControl(node("div", "watch-stage"), "视频画面");
   view.stage.setAttribute("role", "group");
@@ -1781,16 +1957,16 @@ function createPlayer(detail, feed) {
   view.play = playbackButton("播放", "play", toggleVideo, "primary");
   basic.append(view.previous, view.play, view.next);
   const settings = node("div", "transport-group");
-  view.menu = playbackButton("选集", "episodes", () => toggleEpisodes(view, view.panel.hidden, true));
+  view.menu = playbackButton("选集", "episodes", () => toggleEpisodes(view, view.panel.hidden, true), "watch-menu-btn");
   view.menu.setAttribute("aria-expanded", "false");
   view.menu.setAttribute("aria-controls", "watch-episodes");
-  view.moreButton = playbackButton("播放设置", "settings", () => toggleMore(view, view.more.hidden, true));
+  view.moreButton = playbackButton("播放设置", "settings", () => toggleMore(view, view.more.hidden, true), "watch-more-btn");
   view.moreButton.setAttribute("aria-expanded", "false");
   view.moreButton.setAttribute("aria-controls", "watch-options");
-  view.commentsButton = playbackButton("本集评论", "comments", () => toggleComments(view, view.comments.hidden, true));
+  view.commentsButton = playbackButton("本集评论", "comments", () => toggleComments(view, view.comments.hidden, true), "watch-comments-btn");
   view.commentsButton.setAttribute("aria-expanded", "false");
   view.commentsButton.setAttribute("aria-controls", "watch-comments");
-  view.quality = namedControl(node("select"), "清晰度");
+  view.quality = namedControl(node("select", "watch-quality"), "清晰度");
   view.quality.disabled = true;
   view.quality.addEventListener("change", () => switchQuality(view));
   const speed = namedControl(node("select", "watch-speed"), "播放倍速");
@@ -1874,13 +2050,20 @@ function createPlayer(detail, feed) {
       danmaku.disabled = false;
     }
   });
+  danmaku.className = `${danmaku.className} watch-danmaku-btn`.trim();
   danmaku.setAttribute("aria-pressed", String(preferences.danmaku));
   view.danmakuNote = node("span", "danmaku-note");
   view.danmakuNote.setAttribute("role", "status");
   view.danmakuNote.hidden = true;
   settings.append(view.menu, speed, danmaku, view.commentsButton, view.quality, view.moreButton);
+  if (miniSupported()) {
+    view.pip = playbackButton("小窗播放", "pip", () => togglePip(view));
+    syncPip(view);
+    settings.append(view.pip);
+  }
   if (window.ipc?.postMessage || fullscreenSupported()) {
     view.fullscreen = playbackButton("全屏", "fullscreen", () => toggleFullscreen(view));
+    syncFullscreen(view);
     settings.append(view.fullscreen);
   }
   transport.append(basic, settings);
@@ -2196,15 +2379,17 @@ function watchStalls(session, episode) {
       }
     }, 10_000);
   };
-  for (const event of ["waiting", "stalled"]) video.addEventListener(event, schedule);
+  const signal = session.events?.signal;
+  for (const event of ["waiting", "stalled"]) video.addEventListener(event, schedule, { signal });
   for (const event of ["playing", "pause", "ended", "canplay"]) video.addEventListener(event, () => {
     clear();
     session.recoveryTimer = null;
-  });
+  }, { signal });
 }
 
-function watchVideoFrames(session, episode) {
+function watchVideoFrames(session, episode, reusing = false) {
   const { video } = session;
+  const signal = session.events?.signal;
   const clear = () => {
     clearTimeout(session.frameTimer);
     session.frameTimer = null;
@@ -2233,12 +2418,12 @@ function watchVideoFrames(session, episode) {
     }, 1200);
   };
   for (const event of ["loadeddata", "playing", "timeupdate", "canplay"]) {
-    video.addEventListener(event, check);
+    video.addEventListener(event, check, { signal });
   }
   video.addEventListener("resize", () => {
     if (video.videoWidth > 0 && video.videoHeight > 0) clear();
-  });
-  if (video.readyState >= 2) check();
+  }, { signal });
+  if (!reusing && video.readyState >= 2) check();
 }
 
 async function openPlayer(episode, position = 0, prepared, feed) {
@@ -2247,7 +2432,8 @@ async function openPlayer(episode, position = 0, prepared, feed) {
   const focusStage = !state.player || state.player.panel.contains(document.activeElement) || document.activeElement === state.player.play;
   const view = state.player || createPlayer(detail, feed);
   state.player = view;
-  const stopped = stopPlayback();
+  const pipVideo = isVideoInPip(state.playing?.video) ? state.playing.video : null;
+  const stopped = stopPlayback({ preservePipVideo: Boolean(pipVideo) });
   shell.hidden = true;
   watch.hidden = false;
   view.detail = detail;
@@ -2273,16 +2459,24 @@ async function openPlayer(episode, position = 0, prepared, feed) {
   syncControls(view);
   if (focusStage || document.activeElement?.disabled) view.stage.focus({ preventScroll: true });
   if (!episode?.available) {
+    if (pipVideo) exitBrowserPip(pipVideo);
     showControls();
     view.stage.replaceChildren(status(episode ? "本集暂无可播放的来源" : "这部剧暂无可播放的分集", null, "watch-status"));
     return;
   }
   const controller = new AbortController();
   state.prepare = controller;
-  const loading = prepared?.candidate ? null : node("p", "watch-message", "正在准备播放…");
+  const loading = prepared?.candidate && !pipVideo ? null : node("p", "watch-message", "正在准备播放…");
   if (loading) {
     loading.setAttribute("role", "status");
-    view.stage.replaceChildren(loading);
+    if (pipVideo && pipVideo.parentElement === view.stage) {
+      for (const child of [...view.stage.children]) {
+        if (child !== pipVideo) child.remove();
+      }
+      view.stage.append(loading);
+    } else {
+      view.stage.replaceChildren(loading);
+    }
   }
   try {
     await stopped;
@@ -2299,7 +2493,9 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       release(playback.token);
       return;
     }
-    const video = prepared?.candidate || node("video");
+    const reusingPipVideo = Boolean(pipVideo && isVideoInPip(pipVideo));
+    if (reusingPipVideo && prepared?.candidate) discardPreparedCandidate(prepared);
+    const video = reusingPipVideo ? pipVideo : (prepared?.candidate || node("video"));
     video.hidden = false;
     video.playsInline = true;
     video.preload = "auto";
@@ -2310,17 +2506,26 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     video.setAttribute("aria-label", `${label}视频`);
     const autoplay = prepared?.autoplay ?? (view.feed ? state.preferences.feed_autoplay : true);
     const session = { video, playback, token: playback.token, view, sequence: 0, savedAt: 0, queue: Promise.resolve(),
+      events: new AbortController(),
       wantsPlayback: !view.sleepStopped && autoplay, watched: false, playedMs: 0,
-      mse: prepared?.mse || null, mseFailed: Boolean(prepared?.mseFailed),
+      mse: reusingPipVideo ? null : (prepared?.mse || null), mseFailed: Boolean(prepared?.mseFailed),
       retriedOpen: Boolean(prepared?.retriedOpen), nextPreload: null };
+    const signal = session.events.signal;
     if (session.mse) {
       const adoptedMse = session.mse;
       adoptedMse.setErrorHandler?.(() => fallbackFromMse(session, adoptedMse, position / 1000, true));
     }
     state.playing = session;
+    syncPip(view);
+    syncMediaSession(view, episode);
     watchStalls(session, episode);
-    watchVideoFrames(session, episode);
-    video.addEventListener("click", toggleVideo);
+    watchVideoFrames(session, episode, reusingPipVideo);
+    video.addEventListener("click", toggleVideo, { signal });
+    for (const event of ["enterpictureinpicture", "leavepictureinpicture", "webkitpresentationmodechanged"]) {
+      video.addEventListener(event, () => {
+        if (state.playing === session) syncPip(view);
+      }, { signal });
+    }
     const loaded = () => {
       if (state.playing !== session) return;
       if (!session.mse && position > 0 && Number.isFinite(video.duration)) {
@@ -2328,11 +2533,11 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       }
       syncControls(view, video);
     };
-    if (video.readyState >= 1) loaded();
-    else video.addEventListener("loadedmetadata", loaded, { once: true });
+    if (!reusingPipVideo && video.readyState >= 1) loaded();
+    else video.addEventListener("loadedmetadata", loaded, { once: true, signal });
     if (loading) {
-      if (video.readyState >= 2) loading.remove();
-      else video.addEventListener("loadeddata", () => loading.remove(), { once: true });
+      if (!reusingPipVideo && video.readyState >= 2) loading.remove();
+      else video.addEventListener("loadeddata", () => loading.remove(), { once: true, signal });
     }
     for (const event of ["play", "pause", "seeked", "timeupdate", "durationchange"]) {
       video.addEventListener(event, () => {
@@ -2341,7 +2546,7 @@ async function openPlayer(episode, position = 0, prepared, feed) {
         if (event === "play" || event === "pause") {
           if (!video.error && !session.mseSwitching) session.wantsPlayback = event === "play";
           if (!session.mseSwitching && !(event === "pause" && video.ended) &&
-              (event === "pause" || !playerFullscreen() || watch.dataset.idle !== "true")) {
+              (event === "pause" || !playerOverlay() || watch.dataset.idle !== "true")) {
             showControls();
           }
         }
@@ -2361,7 +2566,7 @@ async function openPlayer(episode, position = 0, prepared, feed) {
             event === "timeupdate" && performance.now() - session.savedAt > 4000)) {
           savePosition(session, false, event === "pause" || event === "seeked");
         }
-      });
+      }, { signal });
     }
     video.addEventListener("ended", () => {
       if (state.playing !== session) return;
@@ -2398,8 +2603,8 @@ async function openPlayer(episode, position = 0, prepared, feed) {
         return;
       }
       showControls();
-    });
-    video.addEventListener("error", () => { if (!session.mseSwitching) recoverVideo(session, episode); });
+    }, { signal });
+    video.addEventListener("error", () => { if (!session.mseSwitching) recoverVideo(session, episode); }, { signal });
     if (video.parentElement === view.stage) {
       for (const child of [...view.stage.children]) {
         if (child !== video) child.remove();
@@ -2433,12 +2638,13 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       activateHighSpeedMse(session, position / 1000, session.wantsPlayback);
       syncControls(view, video);
     } else {
-      if (!prepared?.candidate) video.src = `media/${playback.token}`;
+      if (reusingPipVideo || !prepared?.candidate) video.src = `media/${playback.token}`;
       syncControls(view, video);
       if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; showControls(); });
     }
   } catch (error) {
     if (controller.signal.aborted) return;
+    if (pipVideo) exitBrowserPip(pipVideo);
     showControls();
     view.stage.replaceChildren(status(error.message, error.status === 404 ? null : () => openPlayer(episode, position), "watch-status"));
   }
@@ -2462,6 +2668,9 @@ document.addEventListener("keydown", (event) => {
     if (playerFullscreen()) {
       event.preventDefault();
       toggleFullscreen(state.player);
+    } else if (nativeMiniSupported() && watch.hasAttribute("data-mini")) {
+      event.preventDefault();
+      togglePip(state.player);
     } else if (state.player) {
       if (!state.player.more.hidden) toggleMore(state.player, false, true);
       else if (!state.player.panel.hidden) toggleEpisodes(state.player, false, true);
@@ -2487,6 +2696,8 @@ document.addEventListener("keydown", (event) => {
       const direction = event.key.toLowerCase() === "p" ? -1 : 1;
       if (state.player.feed) shiftFeed(state.player, direction);
       else shiftEpisode(direction);
+    } else if (event.key.toLowerCase() === "i" && miniSupported()) {
+      togglePip(state.player);
     }
     else return;
     event.preventDefault();
@@ -2504,7 +2715,21 @@ document.addEventListener("webkitfullscreenchange", onFullscreenChange);
 window.addEventListener("hongguo:fullscreenchange", event => {
   if (typeof event.detail !== "boolean") return;
   watch.toggleAttribute("data-fullscreen", event.detail);
+  if (event.detail) {
+    watch.toggleAttribute("data-mini", false);
+    syncPip(state.player);
+  }
   syncFullscreen(state.player);
+  showControls();
+});
+window.addEventListener("hongguo:minichange", event => {
+  if (typeof event.detail !== "boolean") return;
+  watch.toggleAttribute("data-mini", event.detail);
+  if (event.detail) {
+    watch.toggleAttribute("data-fullscreen", false);
+    syncFullscreen(state.player);
+  }
+  syncPip(state.player);
   showControls();
 });
 window.ipc?.postMessage(JSON.stringify({ type: "fullscreen-state" }));

@@ -303,11 +303,30 @@ h2 { font-size: 20px; line-height: 1.35; font-weight: 700; }
 .watch-message { z-index: 1; color: var(--muted); font-size: 14px; text-align: center; }
 .watch-status { z-index: 1; display: grid; justify-items: center; gap: 13px; max-width: min(440px, 90%); color: var(--text); padding: 18px 22px; border-radius: var(--radius); background: var(--surface); text-align: center; }
 .watch-footer { position: relative; z-index: 2; padding: 5px var(--watch-padding) 12px; background: #18151f; }
-.watch[data-fullscreen] { position: relative; grid-template-rows: minmax(0, 1fr); }
-.watch[data-fullscreen] .watch-theater { grid-template-rows: minmax(0, 1fr); }
-.watch[data-fullscreen] .watch-header { position: absolute; inset: 0 0 auto; background: #18151fed; }
-.watch[data-fullscreen] .watch-footer { position: absolute; inset: auto 0 0; background: #18151fed; }
-.watch[data-fullscreen] .watch-drawer { padding-top: 70px; }
+.watch[data-fullscreen], .watch[data-mini] { position: relative; grid-template-rows: minmax(0, 1fr); }
+.watch[data-fullscreen] .watch-theater, .watch[data-mini] .watch-theater { grid-template-rows: minmax(0, 1fr); }
+.watch[data-fullscreen] .watch-header, .watch[data-mini] .watch-header { position: absolute; inset: 0 0 auto; background: #18151fed; }
+.watch[data-fullscreen] .watch-footer, .watch[data-mini] .watch-footer { position: absolute; inset: auto 0 0; background: #18151fed; }
+.watch[data-fullscreen] .watch-drawer, .watch[data-mini] .watch-drawer { padding-top: 70px; }
+.watch[data-mini] { --watch-padding: 8px; }
+.watch[data-mini] .watch-header { gap: 6px; padding: 6px 8px; }
+.watch[data-mini] .watch-heading h1 { font-size: 13px; }
+.watch[data-mini] .watch-heading .meta { font-size: 11px; }
+.watch[data-mini] .watch-footer { padding: 4px 8px 8px; }
+.watch[data-mini] .timeline { gap: 6px; padding-bottom: 4px; }
+.watch[data-mini] .clock { min-width: 34px; font-size: 11px; }
+.watch[data-mini] .transport { gap: 4px; flex-wrap: nowrap; }
+.watch[data-mini] .transport-group { gap: 4px; flex-wrap: nowrap; }
+.watch[data-mini] .watch-icon { width: 32px; min-height: 32px; }
+.watch[data-mini] .watch-icon svg { width: 18px; height: 18px; }
+.watch[data-mini] .transport .watch-speed { min-width: 48px; min-height: 32px; padding: 3px 5px; font-size: 12px; }
+.watch[data-mini] .watch-menu-btn,
+.watch[data-mini] .watch-danmaku-btn,
+.watch[data-mini] .watch-comments-btn,
+.watch[data-mini] .watch-quality,
+.watch[data-mini] .watch-more-btn,
+.watch[data-mini] .watch-feed-category,
+.watch[data-mini] .watch-detail-btn { display: none; }
 .watch[data-idle] { cursor: none; }
 .watch[data-idle] .watch-header, .watch[data-idle] .watch-footer { visibility: hidden; }
 .timeline { display: flex; align-items: center; gap: 12px; padding-bottom: 6px; color: var(--muted); }

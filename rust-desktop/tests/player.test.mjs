@@ -46,7 +46,7 @@ function player(native = true) {
   const window = new EventTarget();
   if (native) window.ipc = { postMessage: message => messages.push(JSON.parse(message)) };
   const view = {
-    drawer: { hidden: true }, more: { hidden: true }, scrubbing: false, fullscreen: element(),
+    drawer: { hidden: true }, more: { hidden: true }, scrubbing: false, fullscreen: element(), pip: element(),
     stage: { focus() { watch.focused = false; document.activeElement = this; } },
   };
   const video = { paused: false, ended: false };
@@ -402,4 +402,231 @@ test("auto-advancing across episodes keeps fullscreen and hides controls without
   secondVideo.paused = true;
   secondVideo.dispatchEvent(new Event("ended"));
   assert.equal(watch.dataset.idle, undefined);
+});
+
+test("desktop mini-window toggles via native IPC, auto-hides controls, and exits on fullscreen or leave", async () => {
+  const p = player();
+  p.video.videoWidth = 720;
+  p.video.videoHeight = 1280;
+  await p.run("togglePip(state.player)");
+  assert.equal(p.watch.hasAttribute("data-mini"), true);
+  assert.equal(p.view.pip.title, "退出小窗");
+  assert.equal(p.view.pip.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(p.messages.at(-1), { type: "mini", value: true, portrait: true });
+
+  // Controls auto-hide in mini-window mode.
+  p.watch.dispatchEvent(new Event("pointermove"));
+  p.advance(1500);
+  assert.equal(p.watch.dataset.idle, "true");
+
+  // Entering fullscreen clears mini mode.
+  await p.run("toggleFullscreen(state.player)");
+  assert.equal(p.watch.hasAttribute("data-mini"), false);
+  assert.equal(p.watch.hasAttribute("data-fullscreen"), true);
+  assert.equal(p.view.pip.title, "小窗播放");
+
+  // Native minichange event restores mini layout and clears fullscreen.
+  p.window.dispatchEvent(Object.assign(new Event("hongguo:minichange"), { detail: true }));
+  assert.equal(p.watch.hasAttribute("data-mini"), true);
+  assert.equal(p.watch.hasAttribute("data-fullscreen"), false);
+
+  // Leaving player exits native mini mode.
+  p.run("state.playing = null;");
+  await p.run("leavePlayer()");
+  assert.equal(p.watch.hasAttribute("data-mini"), false);
+  assert.deepEqual(p.messages.at(-1), { type: "mini", value: false });
+});
+
+test("browser PiP preserves the same video element across episode auto-advance and exits on leave", async () => {
+  const timers = new Map();
+  let clock = 0;
+  let timerId = 0;
+  function element(tag = "div") {
+    const attributes = new Map();
+    const el = Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      className: "",
+      dataset: {},
+      children: [],
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      style: {},
+      setAttribute: (key, value) => attributes.set(key, String(value)),
+      getAttribute: key => attributes.get(key) ?? null,
+      hasAttribute: key => attributes.has(key),
+      removeAttribute: key => attributes.delete(key),
+      toggleAttribute(key, enabled) { if (enabled) attributes.set(key, ""); else attributes.delete(key); },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (typeof n === "object" && n) {
+            n.parentElement = this;
+            this.children.push(n);
+          }
+        }
+      },
+      prepend(...nodes) {
+        for (const n of nodes.reverse()) {
+          if (typeof n === "object" && n) {
+            n.parentElement = this;
+            this.children.unshift(n);
+          }
+        }
+      },
+      replaceChildren(...nodes) {
+        this.children = [];
+        this.append(...nodes);
+      },
+      remove() {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+        this.parentElement = null;
+      },
+      contains() { return false; },
+      focus() { document.activeElement = this; },
+      querySelector() { return null; },
+      closest() { return null; },
+    });
+    if (tag === "video") {
+      Object.assign(el, {
+        paused: true,
+        ended: false,
+        duration: 60,
+        currentTime: 0,
+        readyState: 4,
+        videoWidth: 720,
+        videoHeight: 1280,
+        seeking: false,
+        error: null,
+        src: "",
+        load() {},
+        pause() {
+          this.paused = true;
+          this.dispatchEvent(new Event("pause"));
+        },
+        play() {
+          this.paused = false;
+          this.dispatchEvent(new Event("play"));
+          return Promise.resolve();
+        },
+        async requestPictureInPicture() {
+          document.pictureInPictureElement = this;
+          this.dispatchEvent(new Event("enterpictureinpicture"));
+        },
+      });
+    }
+    return el;
+  }
+  const watch = Object.assign(element("section"), {
+    hovered: false,
+    focused: false,
+    querySelector() { return null; },
+  });
+  const shell = element("main");
+  const document = Object.assign(new EventTarget(), {
+    fullscreenElement: null,
+    fullscreenEnabled: true,
+    pictureInPictureEnabled: true,
+    pictureInPictureElement: null,
+    activeElement: null,
+    querySelector: selector => selector === "#watch" ? watch : shell,
+    querySelectorAll: () => [],
+    createElement: tag => element(tag),
+    createElementNS: (_ns, tag) => element(tag),
+    createTextNode: text => ({ textContent: text }),
+    async exitFullscreen() {
+      document.fullscreenElement = null;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    },
+    async exitPictureInPicture() {
+      const prev = document.pictureInPictureElement;
+      document.pictureInPictureElement = null;
+      prev?.dispatchEvent(new Event("leavepictureinpicture"));
+    },
+  });
+  const window = new EventTarget();
+  let playCalls = 0;
+  const fetch = (url, options = {}) => {
+    if (url === "api/preferences") return new Promise(() => {});
+    if (url === "api/play" && options.method === "POST") {
+      playCalls += 1;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          token: `pip-tok-${playCalls}`,
+          scope: "full",
+          quality: 720,
+          qualities: [720],
+          recoverable: false,
+          compatible: false,
+          cached: false,
+        }),
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+  };
+  const context = vm.createContext({
+    document,
+    window,
+    navigator: { platform: "MacIntel" },
+    performance: { now: () => clock },
+    Event,
+    AbortController,
+    AbortSignal,
+    URLSearchParams,
+    MediaError: { MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 },
+    HTMLVideoElement: function () {},
+    discoveryState: () => ({}),
+    shouldPreferAvc: () => false,
+    shouldUseHighSpeedMse: () => false,
+    attachHighSpeedMse: () => { throw new Error("unexpected mse"); },
+    attachDanmaku: () => ({ update() {}, destroy() {} }),
+    danmakuOptions: [],
+    frameOptions: [["fit", "适应"]],
+    speedSteps: [100, 150, 200],
+    fetch,
+    setTimeout: (callback, delay) => { timers.set(++timerId, { callback, at: clock + delay }); return timerId; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: () => 0,
+    clearInterval() {},
+  });
+  vm.runInContext(source, context);
+  const episodes = [
+    { id: "ep1", number: 1, available: true, full: true },
+    { id: "ep2", number: 2, available: true, full: true },
+  ];
+  vm.runInContext(`
+    state.preferences.auto_next = true;
+    state.preferences.season_autoplay = false;
+    state.detail = { series: { id: "s1", title: "画中画测试" }, episodes: ${JSON.stringify(episodes)} };
+  `, context);
+
+  await vm.runInContext("openPlayer(state.detail.episodes[0], 0);", context);
+  const firstVideo = vm.runInContext("state.playing.video", context);
+  assert.ok(vm.runInContext("state.player.pip", context));
+
+  // Enter browser PiP.
+  await vm.runInContext("togglePip(state.player);", context);
+  assert.equal(document.pictureInPictureElement, firstVideo);
+  assert.equal(vm.runInContext("state.player.pip.title", context), "退出小窗");
+  assert.equal(vm.runInContext("state.player.pip.getAttribute('aria-pressed')", context), "true");
+
+  // Episode 1 ends -> auto-advance to episode 2 must reuse firstVideo and keep PiP active.
+  firstVideo.ended = true;
+  firstVideo.paused = true;
+  firstVideo.dispatchEvent(new Event("pause"));
+  firstVideo.dispatchEvent(new Event("ended"));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const secondVideo = vm.runInContext("state.playing.video", context);
+  assert.equal(vm.runInContext("state.player.index", context), 1);
+  assert.equal(secondVideo, firstVideo);
+  assert.equal(document.pictureInPictureElement, firstVideo);
+  assert.equal(secondVideo.src, "media/pip-tok-2");
+  assert.equal(vm.runInContext("state.player.pip.title", context), "退出小窗");
+
+  // Leaving player exits browser PiP.
+  await vm.runInContext("leavePlayer();", context);
+  assert.equal(document.pictureInPictureElement, null);
 });

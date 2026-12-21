@@ -132,7 +132,7 @@ fn desktop(
     disable_gpu: bool,
 ) -> Result<()> {
     use tao::{
-        dpi::LogicalSize,
+        dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
         event::{Event, WindowEvent},
         event_loop::{ControlFlow, EventLoopBuilder},
         window::{Fullscreen, Theme, WindowBuilder},
@@ -141,12 +141,13 @@ fn desktop(
 
     enum DesktopEvent {
         Fullscreen(bool),
-        SyncFullscreen,
+        Mini { enabled: bool, portrait: bool },
+        SyncState,
     }
 
-    // 网页里的全屏按钮通过 IPC 通知原生窗口，由 tao 接管真正的全屏。
+    // 网页里的全屏与小窗按钮通过 IPC 通知原生窗口，由 tao 接管真正的窗口状态。
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
-    let fullscreen = event_loop.create_proxy();
+    let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
         .with_title("hongguoTV")
         .with_theme(Some(Theme::Dark))
@@ -207,10 +208,21 @@ fn desktop(
                     };
                     DesktopEvent::Fullscreen(value)
                 }
-                Some("fullscreen-state") => DesktopEvent::SyncFullscreen,
+                Some("mini") => {
+                    let Some(enabled) = message.get("value").and_then(serde_json::Value::as_bool)
+                    else {
+                        return;
+                    };
+                    let portrait = message
+                        .get("portrait")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    DesktopEvent::Mini { enabled, portrait }
+                }
+                Some("fullscreen-state" | "mini-state") => DesktopEvent::SyncState,
                 _ => return,
             };
-            let _ = fullscreen.send_event(event);
+            let _ = proxy.send_event(event);
         })
         .with_new_window_req_handler(move |url, _| {
             if hongguo_desktop::catalog::is_official_player_url(&url)
@@ -224,29 +236,91 @@ fn desktop(
         .build(&window)
         .context(webview_error)?;
     let mut reported_fullscreen = false;
+    let mut reported_mini = false;
+    let mut mini_mode = false;
+    let mut saved_bounds: Option<(Option<PhysicalPosition<i32>>, PhysicalSize<u32>)> = None;
+    let restore_normal_window =
+        |window: &tao::window::Window,
+         saved: &mut Option<(Option<PhysicalPosition<i32>>, PhysicalSize<u32>)>| {
+            window.set_always_on_top(false);
+            window.set_min_inner_size(Some(LogicalSize::new(700.0, 525.0)));
+            if let Some((pos, size)) = saved.take() {
+                window.set_inner_size(size);
+                if let Some(pos) = pos {
+                    window.set_outer_position(pos);
+                }
+            } else {
+                window.set_inner_size(LogicalSize::new(1180.0, 800.0));
+            }
+        };
     event_loop.run(move |event, _, flow| {
         #[cfg(target_os = "windows")]
         let _keep_alive = (&runtime, &server, &window, &webview, &web_context);
         #[cfg(not(target_os = "windows"))]
         let _keep_alive = (&runtime, &server, &window, &webview);
         *flow = ControlFlow::Wait;
-        let sync_requested = matches!(&event, Event::UserEvent(DesktopEvent::SyncFullscreen));
+        let sync_requested = matches!(&event, Event::UserEvent(DesktopEvent::SyncState));
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => *flow = ControlFlow::Exit,
             Event::UserEvent(DesktopEvent::Fullscreen(full)) => {
-                window.set_fullscreen(if full {
-                    Some(Fullscreen::Borderless(None))
+                if full {
+                    if mini_mode {
+                        mini_mode = false;
+                        restore_normal_window(&window, &mut saved_bounds);
+                    } else if window.fullscreen().is_none() {
+                        saved_bounds = Some((window.outer_position().ok(), window.inner_size()));
+                    }
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                 } else {
-                    None
-                });
+                    window.set_fullscreen(None);
+                }
+            }
+            Event::UserEvent(DesktopEvent::Mini { enabled, portrait }) => {
+                if enabled && !mini_mode {
+                    if window.fullscreen().is_some() {
+                        window.set_fullscreen(None);
+                    } else {
+                        saved_bounds = Some((window.outer_position().ok(), window.inner_size()));
+                    }
+                    let mini_logical = if portrait {
+                        LogicalSize::new(320.0, 560.0)
+                    } else {
+                        LogicalSize::new(480.0, 270.0)
+                    };
+                    window.set_min_inner_size(Some(LogicalSize::new(220.0, 220.0)));
+                    window.set_inner_size(mini_logical);
+                    let scale = window.scale_factor();
+                    let mini_phys = mini_logical.to_physical::<u32>(scale);
+                    if let Some(monitor) = window.current_monitor() {
+                        let mon_pos = monitor.position();
+                        let mon_size = monitor.size();
+                        let margin_x = (28.0 * scale).round() as i32;
+                        let margin_y = (64.0 * scale).round() as i32;
+                        let x = mon_pos.x
+                            + (mon_size.width as i32 - mini_phys.width as i32 - margin_x).max(0);
+                        let y = mon_pos.y
+                            + (mon_size.height as i32 - mini_phys.height as i32 - margin_y).max(0);
+                        window.set_outer_position(PhysicalPosition::new(x, y));
+                    }
+                    window.set_always_on_top(true);
+                    mini_mode = true;
+                } else if !enabled && mini_mode {
+                    mini_mode = false;
+                    restore_normal_window(&window, &mut saved_bounds);
+                }
             }
             _ => {}
         }
         // 系统按钮也能切换全屏，页面必须跟随窗口的实际状态。
         let full = window.fullscreen().is_some();
+        if full && mini_mode {
+            mini_mode = false;
+            window.set_always_on_top(false);
+            window.set_min_inner_size(Some(LogicalSize::new(700.0, 525.0)));
+        }
         if sync_requested || full != reported_fullscreen {
             let script = format!(
                 "window.dispatchEvent(new CustomEvent('hongguo:fullscreenchange', {{ detail: {full} }}));"
@@ -254,6 +328,15 @@ fn desktop(
             match webview.evaluate_script(&script) {
                 Ok(()) => reported_fullscreen = full,
                 Err(error) => eprintln!("同步全屏状态失败：{error}"),
+            }
+        }
+        if sync_requested || mini_mode != reported_mini {
+            let script = format!(
+                "window.dispatchEvent(new CustomEvent('hongguo:minichange', {{ detail: {mini_mode} }}));"
+            );
+            match webview.evaluate_script(&script) {
+                Ok(()) => reported_mini = mini_mode,
+                Err(error) => eprintln!("同步小窗状态失败：{error}"),
             }
         }
     })
