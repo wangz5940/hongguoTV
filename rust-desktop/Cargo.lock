@@ -1152,6 +1152,7 @@ dependencies = [
  "async-stream",
  "axum",
  "base64 0.22.1",
+ "flate2",
  "hongguo-playback",
  "objc2",
  "objc2-app-kit",

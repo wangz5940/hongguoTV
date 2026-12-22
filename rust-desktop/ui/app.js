@@ -1197,7 +1197,9 @@ function fallbackFromMse(session, handle, fallbackSeconds, autoplay) {
   session.mse = null;
   session.mseFailed = true;
   session.mseSwitching = true;
-  video.src = `media/${session.token}`;
+  const useDirect = !session.directFailed && Boolean(directMediaUrl(session.playback));
+  session.direct = useDirect;
+  video.src = playbackMediaUrl(session.playback, !useDirect);
   session.mseSwitching = false;
   const restore = () => {
     if (state.playing !== session) return;
@@ -1218,6 +1220,14 @@ function activateHighSpeedMse(session, startSeconds, autoplay) {
   const { video, view } = session;
   const target = Number.isFinite(startSeconds) ? Math.max(0, startSeconds) : 0;
   session.mseSwitching = true;
+  session.direct = false;
+  if (!view.sleepStopped) {
+    view.episodeLabel.textContent = formatEpisodeStatus(session.label || "", session.playback, {
+      recovered: session.recovered,
+      direct: false,
+      proxyFallback: false,
+    });
+  }
   if (!video.paused) video.pause();
   const handle = attachHighSpeedMse(video, session.token, {
     startTime: target,
@@ -1309,6 +1319,8 @@ function maybePrepareNextEpisode(session) {
       view.stage.append(candidate);
 
       let mseFailed = false;
+      let direct = false;
+      let directFailed = false;
       if (shouldUseHighSpeedMse(view.rate)) {
         try {
           await new Promise((resolve, reject) => {
@@ -1331,10 +1343,14 @@ function maybePrepareNextEpisode(session) {
           mseHandle = null;
           if (controller.signal.aborted || state.playing !== session) return;
           mseFailed = true;
-          await prepareVideo(candidate, "media/" + nextPlayback.token, controller.signal);
+          const prep = await preparePlaybackVideo(candidate, nextPlayback, controller.signal);
+          direct = prep.direct;
+          directFailed = Boolean(prep.directFailed);
         }
       } else {
-        await prepareVideo(candidate, "media/" + nextPlayback.token, controller.signal);
+        const prep = await preparePlaybackVideo(candidate, nextPlayback, controller.signal);
+        direct = prep.direct;
+        directFailed = Boolean(prep.directFailed);
       }
       if (controller.signal.aborted || state.playing !== session || session.nextPreload !== preload) return;
       preload.prepared = {
@@ -1342,6 +1358,8 @@ function maybePrepareNextEpisode(session) {
         candidate,
         mse: mseHandle,
         mseFailed,
+        direct,
+        directFailed,
         autoplay: true,
         seamless: true,
       };
@@ -2146,6 +2164,30 @@ function qualityOptions(view, playback) {
   view.quality.value = playback.quality;
 }
 
+function proxyMediaUrl(token) {
+  return `media/${token}`;
+}
+
+function directMediaUrl(playback) {
+  return typeof playback?.direct_url === "string" && playback.direct_url.startsWith("https://")
+    ? playback.direct_url
+    : null;
+}
+
+function playbackMediaUrl(playback, useProxy = false) {
+  return (!useProxy && directMediaUrl(playback)) || proxyMediaUrl(playback.token);
+}
+
+function formatEpisodeStatus(label, playback, options = {}) {
+  const source = playback.qualities.length === 1 ? "仅提供 " : "";
+  const mode = playback.scope === "full" ? "正片" : "公开试看";
+  const quality = playback.quality > 0 ? `${playback.quality}P` : "自动";
+  const recovery = playback.compatible ? " · 兼容源" : options.recovered ? " · 备用源" : "";
+  const cachedTag = playback.cached ? " · 已缓存" : "";
+  const routeTag = options.direct ? " · 直连" : options.proxyFallback ? " · 代理" : "";
+  return `${label}${mode} · ${source}${quality}${recovery}${cachedTag}${routeTag}`;
+}
+
 function prepareVideo(video, source, signal) {
   return new Promise((resolve, reject) => {
     function finish(error) {
@@ -2167,6 +2209,20 @@ function prepareVideo(video, source, signal) {
   });
 }
 
+async function preparePlaybackVideo(video, playback, signal) {
+  const direct = directMediaUrl(playback);
+  if (direct) {
+    try {
+      await prepareVideo(video, direct, signal);
+      return { direct: true, directFailed: false };
+    } catch (error) {
+      if (signal.aborted || error?.name === "AbortError") throw error;
+    }
+  }
+  await prepareVideo(video, proxyMediaUrl(playback.token), signal);
+  return { direct: false, directFailed: Boolean(direct) };
+}
+
 async function switchQuality(view) {
   const current = state.playing;
   if (!current || current.view !== view || view.qualityChange) return;
@@ -2185,9 +2241,15 @@ async function switchQuality(view) {
     candidate.preload = "auto";
     candidate.hidden = true;
     view.stage.append(candidate);
-    await prepareVideo(candidate, "media/" + playback.token, controller.signal);
+    const prep = await preparePlaybackVideo(candidate, playback, controller.signal);
     if (state.playing !== current) return;
-    const prepared = { playback, candidate, autoplay: !current.video.paused };
+    const prepared = {
+      playback,
+      candidate,
+      direct: prep.direct,
+      directFailed: prep.directFailed,
+      autoplay: !current.video.paused,
+    };
     view.qualityChange = null;
     playback = null;
     candidate = null;
@@ -2281,6 +2343,34 @@ async function recoverVideo(session, episode, position = Math.round(session.vide
     || video.error?.code === MediaError.MEDIA_ERR_DECODE
     || video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
   if (decoder) state.preferAvc = true;
+  if (session.direct && !session.directFailed && !decoder) {
+    session.directFailed = true;
+    session.direct = false;
+    const resumeSeconds = Number.isFinite(video.currentTime) && video.currentTime > 0
+      ? video.currentTime
+      : (Number.isFinite(position) ? Math.max(0, position / 1000) : 0);
+    if (!view.sleepStopped) {
+      view.episodeLabel.textContent = formatEpisodeStatus(session.label || "", session.playback, {
+        recovered: session.recovered,
+        direct: false,
+        proxyFallback: true,
+      });
+    }
+    video.src = proxyMediaUrl(session.token);
+    const restore = () => {
+      if (state.playing !== session) return;
+      if (resumeSeconds > 0 && Number.isFinite(video.duration)) {
+        video.currentTime = Math.min(resumeSeconds, Math.max(0, video.duration - 1));
+      }
+      video.defaultPlaybackRate = view.rate;
+      video.playbackRate = view.rate;
+      if (canResume()) {
+        video.play().catch(() => { session.wantsPlayback = false; showControls(); });
+      }
+    };
+    video.addEventListener("loadedmetadata", restore, { once: true, signal: session.events?.signal });
+    return;
+  }
   if (session.playback.recoverable) {
     const controller = new AbortController();
     session.recovery = controller;
@@ -2298,6 +2388,8 @@ async function recoverVideo(session, episode, position = Math.round(session.vide
       view.stage.append(candidate);
       const resume = Math.round(video.currentTime * 1000) || position;
       let mseFailed = false;
+      let direct = false;
+      let directFailed = false;
       if (shouldUseHighSpeedMse(view.rate) && !session.mseFailed) {
         try {
           await new Promise((resolve, reject) => {
@@ -2320,10 +2412,14 @@ async function recoverVideo(session, episode, position = Math.round(session.vide
           mseHandle = null;
           if (controller.signal.aborted || state.playing !== session) return;
           mseFailed = true;
-          await prepareVideo(candidate, `media/${playback.token}`, controller.signal);
+          const prep = await preparePlaybackVideo(candidate, playback, controller.signal);
+          direct = prep.direct;
+          directFailed = prep.directFailed;
         }
       } else {
-        await prepareVideo(candidate, `media/${playback.token}`, controller.signal);
+        const prep = await preparePlaybackVideo(candidate, playback, controller.signal);
+        direct = prep.direct;
+        directFailed = prep.directFailed;
       }
       if (controller.signal.aborted || state.playing !== session) return;
       // The primary may have recovered while the new source was preparing.
@@ -2333,6 +2429,8 @@ async function recoverVideo(session, episode, position = Math.round(session.vide
         candidate,
         mse: mseHandle,
         mseFailed,
+        direct,
+        directFailed,
         autoplay: canResume(),
         recovered: true,
         retriedOpen: session.retriedOpen,
@@ -2505,7 +2603,14 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     video.playbackRate = view.rate;
     video.setAttribute("aria-label", `${label}视频`);
     const autoplay = prepared?.autoplay ?? (view.feed ? state.preferences.feed_autoplay : true);
-    const session = { video, playback, token: playback.token, view, sequence: 0, savedAt: 0, queue: Promise.resolve(),
+    const useMse = Boolean((!reusingPipVideo && prepared?.mse) || (shouldUseHighSpeedMse(view.rate) && !prepared?.mseFailed));
+    const useDirect = !useMse && !prepared?.directFailed && (
+      (!reusingPipVideo && prepared?.candidate) ? Boolean(prepared.direct) : Boolean(directMediaUrl(playback))
+    );
+    const session = { video, playback, token: playback.token, view, label,
+      recovered: Boolean(prepared?.recovered),
+      direct: useDirect, directFailed: Boolean(prepared?.directFailed),
+      sequence: 0, savedAt: 0, queue: Promise.resolve(),
       events: new AbortController(),
       wantsPlayback: !view.sleepStopped && autoplay, watched: false, playedMs: 0,
       mse: reusingPipVideo ? null : (prepared?.mse || null), mseFailed: Boolean(prepared?.mseFailed),
@@ -2621,12 +2726,11 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       view.danmakuNote.hidden = !unavailable;
     });
     if (!view.sleepStopped) {
-      const source = playback.qualities.length === 1 ? "仅提供 " : "";
-      const mode = playback.scope === "full" ? "正片" : "公开试看";
-      const quality = playback.quality > 0 ? `${playback.quality}P` : "自动";
-      const recovery = playback.compatible ? " · 兼容源" : prepared?.recovered ? " · 备用源" : "";
-      const cachedTag = playback.cached ? " · 已缓存" : "";
-      view.episodeLabel.textContent = `${label}${mode} · ${source}${quality}${recovery}${cachedTag}`;
+      view.episodeLabel.textContent = formatEpisodeStatus(label, playback, {
+        recovered: Boolean(prepared?.recovered),
+        direct: session.direct,
+        proxyFallback: Boolean(prepared?.directFailed),
+      });
     }
     qualityOptions(view, playback);
     if (session.mse) {
@@ -2638,7 +2742,7 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       activateHighSpeedMse(session, position / 1000, session.wantsPlayback);
       syncControls(view, video);
     } else {
-      if (reusingPipVideo || !prepared?.candidate) video.src = `media/${playback.token}`;
+      if (reusingPipVideo || !prepared?.candidate) video.src = playbackMediaUrl(playback, !session.direct);
       syncControls(view, video);
       if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; showControls(); });
     }

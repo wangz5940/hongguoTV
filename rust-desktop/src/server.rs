@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    io::Write,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -10,7 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use axum::Json;
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Path as RoutePath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -129,6 +130,7 @@ struct App {
     readers: Arc<Semaphore>,
     prepares: Arc<Semaphore>,
     update_download: Arc<Semaphore>,
+    listen_mode: bool,
 }
 
 #[derive(Clone)]
@@ -271,6 +273,7 @@ async fn start_internal(data_dir: &Path, listen: Option<SocketAddr>) -> Result<R
         readers: Arc::new(Semaphore::new(24)),
         prepares: Arc::new(Semaphore::new(8)),
         update_download: Arc::new(Semaphore::new(1)),
+        listen_mode: listen.is_some(),
     };
     let prefetch = app.prefetch.clone();
     let account = app.account.clone();
@@ -408,7 +411,8 @@ async fn start_internal(data_dir: &Path, listen: Option<SocketAddr>) -> Result<R
         .route("/media/{token}/fmp4/manifest", get(fmp4_manifest))
         .route("/media/{token}/fmp4/init", get(fmp4_init))
         .route("/media/{token}/fmp4/segment/{index}", get(fmp4_segment))
-        .with_state(app);
+        .with_state(app)
+        .layer(middleware::from_fn(compress_response));
     let (url, router) = if listen.is_some() {
         let mode = GuardMode::Listen;
         let router = routes.layer(middleware::from_fn(move |request: Request, next: Next| {
@@ -524,10 +528,136 @@ async fn guard(request: Request, next: Next, mode: &GuardMode) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'self'; img-src 'self' https:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-    ));
+    let csp = match mode {
+        GuardMode::Desktop { .. } => {
+            "default-src 'self'; img-src 'self' https:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        }
+        GuardMode::Listen => {
+            "default-src 'self'; img-src 'self' https:; media-src 'self' blob: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        }
+    };
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
     response
+}
+
+const GZIP_MIN_BYTES: usize = 256;
+const GZIP_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim();
+            if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
+                continue;
+            }
+            let mut quality = 1.0_f32;
+            for param in parts {
+                if let Some((key, val)) = param.split_once('=')
+                    && key.trim().eq_ignore_ascii_case("q")
+                    && let Ok(parsed) = val.trim().parse::<f32>()
+                {
+                    quality = parsed;
+                }
+            }
+            if quality > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_compressible_content_type(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or("").trim();
+    mime.starts_with("text/")
+        || mime.eq_ignore_ascii_case("application/json")
+        || mime.eq_ignore_ascii_case("application/javascript")
+        || mime.eq_ignore_ascii_case("image/svg+xml")
+}
+
+fn append_vary_accept_encoding(headers: &mut HeaderMap) {
+    let already_varies = headers.get_all(header::VARY).iter().any(|value| {
+        value.to_str().is_ok_and(|raw| {
+            raw.split(',').any(|token| {
+                let token = token.trim();
+                token == "*" || token.eq_ignore_ascii_case("accept-encoding")
+            })
+        })
+    });
+    if !already_varies {
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
+async fn compress_response(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let client_accepts_gzip = accepts_gzip(request.headers());
+    let mut response = next.run(request).await;
+
+    if method == Method::HEAD
+        || path.starts_with("/media/")
+        || path == "/api/update/download"
+        || response.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return response;
+    }
+    let status = response.status();
+    if status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || status == StatusCode::PARTIAL_CONTENT
+    {
+        return response;
+    }
+    if !is_compressible_content_type(response.headers()) {
+        return response;
+    }
+
+    append_vary_accept_encoding(response.headers_mut());
+    if !client_accepts_gzip {
+        return response;
+    }
+    if let Some(exact) = response.body().size_hint().exact() {
+        let exact = usize::try_from(exact).unwrap_or(usize::MAX);
+        if !(GZIP_MIN_BYTES..=GZIP_MAX_BYTES).contains(&exact) {
+            return response;
+        }
+    }
+
+    let (mut parts, body) = response.into_parts();
+    let Ok(raw) = axum::body::to_bytes(body, GZIP_MAX_BYTES).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    if raw.len() < GZIP_MIN_BYTES {
+        return Response::from_parts(parts, Body::from(raw));
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    if encoder.write_all(&raw).is_ok()
+        && let Ok(compressed) = encoder.finish()
+        && compressed.len() < raw.len()
+    {
+        parts
+            .headers
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        if let Ok(len) = HeaderValue::from_str(&compressed.len().to_string()) {
+            parts.headers.insert(header::CONTENT_LENGTH, len);
+        } else {
+            parts.headers.remove(header::CONTENT_LENGTH);
+        }
+        return Response::from_parts(parts, Body::from(compressed));
+    }
+    Response::from_parts(parts, Body::from(raw))
 }
 
 fn asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
@@ -1306,6 +1436,23 @@ struct Playback {
     quality: u16,
     qualities: Vec<u16>,
     scope: PlaybackScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_url: Option<String>,
+}
+
+fn direct_url_for(
+    listen_mode: bool,
+    media: &MediaSource,
+    source: &SelectedSource,
+) -> Option<String> {
+    if !listen_mode || source.key.is_some() || source.referer.is_some() {
+        return None;
+    }
+    let MediaSource::Remote(remote) = media else {
+        return None;
+    };
+    let url = remote.url();
+    (url.scheme() == "https").then(|| url.to_string())
 }
 
 async fn prefetch_status(
@@ -1352,12 +1499,13 @@ async fn play(
         PlaybackScope::Preview
     });
     let maximum = app.store.preferences().map_err(ApiError::storage)?.quality;
+    let prefer_avc = selection.prefer_avc || app.listen_mode;
     let key = PrefetchKey::new(
         authorization,
         &selection.series,
         &episode.id,
         scope,
-        selection.prefer_avc,
+        prefer_avc,
     );
 
     let (media, source, compatible_source, source_is_avc, registered_source) = if let Some(cached) =
@@ -1383,7 +1531,7 @@ async fn play(
                     };
                     let ladder = app
                         .registered
-                        .ladder_for(&episode.id, &preferred_qualities, selection.prefer_avc)
+                        .ladder_for(&episode.id, &preferred_qualities, prefer_avc)
                         .await
                         .map_err(|error| ApiError::upstream(error.into()))?;
                     (ladder, true)
@@ -1398,7 +1546,7 @@ async fn play(
         };
         let source = sources
             .clone()
-            .select_with_codec(maximum, selection.quality, selection.prefer_avc)
+            .select_with_codec(maximum, selection.quality, prefer_avc)
             .ok_or_else(|| ApiError::bad_request("本集暂未提供所选清晰度"))?;
         let source_is_avc = sources.is_avc(&source);
         let client = match source.scope {
@@ -1433,6 +1581,7 @@ async fn play(
         sessions.remove(index);
     }
     let cached = media.is_cached();
+    let direct_url = direct_url_for(app.listen_mode, &media, &source);
     let recoverable = compatible_source.is_some()
         || registered_source
         || matches!(scope, PlaybackScope::Preview)
@@ -1448,7 +1597,7 @@ async fn play(
                 &selection.series,
                 &row.id,
                 scope,
-                selection.prefer_avc,
+                prefer_avc,
             )
         })
         .collect();
@@ -1474,20 +1623,22 @@ async fn play(
     });
     drop(sessions);
 
-    app.prefetch.schedule(
-        key,
-        upcoming,
-        PrefetchContext {
-            registered: app.registered.clone(),
-            site,
-            sources: app.sources.clone(),
-            full_media: app.full_media.clone(),
-            account: app.account.clone(),
-            account_revision: authorization,
-            maximum_quality: maximum,
-            prefer_avc: selection.prefer_avc,
-        },
-    );
+    if direct_url.is_none() {
+        app.prefetch.schedule(
+            key,
+            upcoming,
+            PrefetchContext {
+                registered: app.registered.clone(),
+                site,
+                sources: app.sources.clone(),
+                full_media: app.full_media.clone(),
+                account: app.account.clone(),
+                account_revision: authorization,
+                maximum_quality: maximum,
+                prefer_avc,
+            },
+        );
+    }
 
     Ok(Json(Playback {
         recoverable,
@@ -1497,6 +1648,7 @@ async fn play(
         quality: source.quality,
         qualities: source.qualities,
         scope: source.scope,
+        direct_url,
     }))
 }
 
@@ -1594,7 +1746,7 @@ async fn recover(
                     scope,
                     registered_source,
                     requested_quality,
-                    decoder || source_is_avc,
+                    decoder || source_is_avc || app.listen_mode,
                     decoder,
                     client,
                 ) => result,
@@ -1630,6 +1782,7 @@ async fn recover(
         last_sequence: 0,
         last_used: Instant::now(),
     };
+    let direct_url = direct_url_for(app.listen_mode, &next.media, &next.source);
     let playback = Playback {
         recoverable: false,
         compatible,
@@ -1638,6 +1791,7 @@ async fn recover(
         quality: next.source.quality,
         qualities: next.source.qualities.clone(),
         scope: next.scope,
+        direct_url,
     };
     if sessions.len() == MAX_SESSIONS
         && let Some((index, _)) = sessions
@@ -1998,5 +2152,204 @@ mod tests {
             .await
             .expect("cross-origin api/app");
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn accepts_gzip_parses_quality_values_and_case() {
+        let mut headers = HeaderMap::new();
+        assert!(!accepts_gzip(&headers));
+
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br, gzip, deflate"));
+        assert!(accepts_gzip(&headers));
+
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("GZIP;q=0.5"));
+        assert!(accepts_gzip(&headers));
+
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0, br"));
+        assert!(!accepts_gzip(&headers));
+
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        assert!(!accepts_gzip(&headers));
+    }
+
+    #[tokio::test]
+    async fn direct_url_only_allows_unencrypted_referer_free_https_in_listen_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cached_path = dir.path().join("cached.mp4");
+        std::fs::write(&cached_path, [0u8; 64]).expect("write cached");
+        let cached_media = MediaSource::Cached(Arc::new(crate::media::CachedFile::new(
+            cached_path,
+            64,
+        )));
+
+        let mut fixture = [0u8; 64];
+        fixture[4..8].copy_from_slice(b"ftyp");
+        let mock = Router::new().route(
+            "/clip.mp4",
+            get(move |headers: HeaderMap| async move {
+                let raw = headers[header::RANGE].to_str().unwrap();
+                let part = hongguo_playback::range::ByteRange::from_header(raw, 64).unwrap();
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, "video/mp4")
+                    .header(header::CONTENT_RANGE, part.content_range(64))
+                    .body(Body::from(
+                        fixture[part.start as usize..=part.end as usize].to_vec(),
+                    ))
+                    .unwrap()
+            }),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let http_url = reqwest::Url::parse(&format!(
+            "http://{}/clip.mp4",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+
+        let remote_http = MediaSource::Remote(Arc::new(
+            RemoteMp4::open(reqwest::Client::new(), http_url.clone(), None)
+                .await
+                .unwrap(),
+        ));
+        let base_source = SelectedSource {
+            url: http_url.clone(),
+            backup_url: None,
+            referer: None,
+            quality: 1080,
+            qualities: vec![720, 1080],
+            scope: PlaybackScope::Full,
+            key: None,
+        };
+        // Non-HTTPS remote URL must not be exposed as direct_url.
+        assert_eq!(direct_url_for(true, &remote_http, &base_source), None);
+        // Cached local file must not be exposed as direct_url.
+        assert_eq!(direct_url_for(true, &cached_media, &base_source), None);
+        // Desktop mode must not return direct_url.
+        assert_eq!(direct_url_for(false, &remote_http, &base_source), None);
+        // Encrypted or referer-gated sources must never return direct_url.
+        let mut encrypted = base_source.clone();
+        encrypted.key = Some([1u8; 16]);
+        assert_eq!(direct_url_for(true, &remote_http, &encrypted), None);
+        let mut with_referer = base_source.clone();
+        with_referer.referer = Some(reqwest::Url::parse("https://hongguoduanju.com/").unwrap());
+        assert_eq!(direct_url_for(true, &remote_http, &with_referer), None);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_mode_serves_gzip_for_static_and_api_and_skips_binary() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_with_listen(dir.path(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("listen server starts");
+
+        // Disable automatic decompression in reqwest so we inspect the raw wire response.
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .no_brotli()
+            .build()
+            .expect("client");
+
+        // 1. Static JS with Accept-Encoding: gzip -> compressed, Vary: Accept-Encoding, Listen CSP allows https media-src.
+        let js_gz = client
+            .get(format!("{}app.js", server.url))
+            .header(header::ACCEPT_ENCODING, "gzip, deflate")
+            .send()
+            .await
+            .expect("app.js gzip");
+        assert_eq!(js_gz.status(), StatusCode::OK);
+        assert_eq!(
+            js_gz.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert!(
+            js_gz.headers().get(header::VARY).and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding"))
+        );
+        assert!(
+            js_gz.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("media-src 'self' blob: https:"))
+        );
+        let gz_bytes = js_gz.bytes().await.expect("gz bytes");
+        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).expect("gunzip");
+        assert_eq!(decoded, include_bytes!("../ui/app.js"));
+        assert!(gz_bytes.len() < decoded.len() / 2);
+
+        // 2. Static JS without gzip -> uncompressed raw body.
+        let js_plain = client
+            .get(format!("{}app.js", server.url))
+            .header(header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .expect("app.js plain");
+        assert_eq!(js_plain.status(), StatusCode::OK);
+        assert!(js_plain.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(js_plain.bytes().await.unwrap(), &include_bytes!("../ui/app.js")[..]);
+
+        // 3. API JSON >= 256 bytes -> gzipped (populate recent searches so /api/search/recent > 256B).
+        for idx in 0..16 {
+            let payload = serde_json::json!({ "q": format!("测试压缩短剧标题编号-{idx:02}-abcdefghijklmno") }).to_string();
+            let post_res = client
+                .post(format!("{}api/search/recent", server.url))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(payload)
+                .send()
+                .await
+                .expect("remember search");
+            assert!(post_res.status().is_success());
+        }
+        let api_gz = client
+            .get(format!("{}api/search/recent", server.url))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .expect("api/search/recent gzip");
+        assert_eq!(api_gz.status(), StatusCode::OK);
+        assert_eq!(
+            api_gz.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert!(
+            api_gz.headers().get(header::VARY).and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding"))
+        );
+        let api_gz_bytes = api_gz.bytes().await.expect("api gz bytes");
+        let mut api_decoder = flate2::read::GzDecoder::new(&api_gz_bytes[..]);
+        let mut api_decoded = Vec::new();
+        api_decoder.read_to_end(&mut api_decoded).expect("api gunzip");
+        let api_json: serde_json::Value = serde_json::from_slice(&api_decoded).expect("valid json");
+        assert!(api_json.as_array().is_some_and(|items| items.len() >= 10));
+
+        // 4. Static HTML (index.html > 1.7 KB) -> gzipped.
+        let html_gz = client
+            .get(&server.url)
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .expect("index.html gzip");
+        assert_eq!(html_gz.status(), StatusCode::OK);
+        assert_eq!(
+            html_gz.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+
+        // 5. Binary PNG -> never gzipped.
+        let png = client
+            .get(format!("{}logo.png", server.url))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .expect("logo.png");
+        assert_eq!(png.status(), StatusCode::OK);
+        assert!(png.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(png.bytes().await.unwrap(), &include_bytes!("../../assets/brand/logo-pixel.png")[..]);
     }
 }

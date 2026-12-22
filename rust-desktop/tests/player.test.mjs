@@ -630,3 +630,226 @@ test("browser PiP preserves the same video element across episode auto-advance a
   await vm.runInContext("leavePlayer();", context);
   assert.equal(document.pictureInPictureElement, null);
 });
+
+
+test("uses direct_url when provided and falls back in-place to proxy before recover", async () => {
+  const timers = new Map();
+  let clock = 0;
+  let timerId = 0;
+  function element(tag = "div") {
+    const attributes = new Map();
+    const children = [];
+    const el = Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      style: {},
+      children,
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      title: "",
+      value: "",
+      parentElement: null,
+      setAttribute: (key, value) => attributes.set(key, String(value)),
+      getAttribute: key => attributes.get(key) ?? null,
+      hasAttribute: key => attributes.has(key),
+      removeAttribute(key) {
+        attributes.delete(key);
+        if (key === "src") this.src = "";
+      },
+      toggleAttribute(key, enabled) { if (enabled) attributes.set(key, ""); else attributes.delete(key); },
+      focus() {},
+      scrollIntoView() {},
+      append(...nodes) {
+        for (const node of nodes) {
+          if (node && typeof node === "object") {
+            node.parentElement = el;
+            children.push(node);
+          }
+        }
+      },
+      prepend(...nodes) {
+        for (const node of nodes.reverse()) {
+          if (node && typeof node === "object") {
+            node.parentElement = el;
+            children.unshift(node);
+          }
+        }
+      },
+      replaceChildren(...nodes) {
+        for (const child of children) child.parentElement = null;
+        children.length = 0;
+        this.append(...nodes);
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const list = this.parentElement.children;
+        const i = list.indexOf(this);
+        if (i >= 0) list.splice(i, 1);
+        this.parentElement = null;
+      },
+      contains: () => false,
+      matches: () => false,
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      classList: { toggle() {}, add() {}, remove() {} },
+    });
+    if (tag === "video") {
+      Object.assign(el, {
+        src: "",
+        paused: true,
+        ended: false,
+        seeking: false,
+        currentTime: 0,
+        duration: 120,
+        readyState: 0,
+        videoWidth: 1080,
+        videoHeight: 1920,
+        volume: 1,
+        muted: false,
+        playbackRate: 1,
+        defaultPlaybackRate: 1,
+        error: null,
+        load() {},
+        pause() {
+          this.paused = true;
+          this.dispatchEvent(new Event("pause"));
+        },
+        play() {
+          this.paused = false;
+          this.dispatchEvent(new Event("play"));
+          return Promise.resolve();
+        },
+      });
+    }
+    return el;
+  }
+  const watch = Object.assign(element("section"), {
+    hovered: false,
+    focused: false,
+    querySelector() { return null; },
+  });
+  const shell = element("main");
+  const document = Object.assign(new EventTarget(), {
+    fullscreenElement: null,
+    fullscreenEnabled: true,
+    pictureInPictureEnabled: false,
+    pictureInPictureElement: null,
+    activeElement: null,
+    querySelector: selector => selector === "#watch" ? watch : shell,
+    querySelectorAll: () => [],
+    createElement: tag => element(tag),
+    createElementNS: (_ns, tag) => element(tag),
+    createTextNode: text => ({ textContent: text }),
+  });
+  const window = new EventTarget();
+  let recoverCalls = 0;
+  const directUrl = "https://v5-ex-reading-video-a.qznovelvod.com/clip-1080p.mp4?sign=abc";
+  const backupDirectUrl = "https://v5-reading-video-b.qznovelvod.com/clip-1080p-backup.mp4?sign=def";
+
+  const fetch = (url, options = {}) => {
+    if (url === "api/preferences") return new Promise(() => {});
+    if (String(url).startsWith("api/prefetch/")) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ episodes: [] }) });
+    }
+    if (url === "api/play" && options.method === "POST") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          token: "direct-tok-1",
+          scope: "full",
+          quality: 1080,
+          qualities: [720, 1080],
+          recoverable: true,
+          compatible: false,
+          cached: false,
+          direct_url: directUrl,
+        }),
+      });
+    }
+    if (url === "api/play/direct-tok-1/recover" && options.method === "POST") {
+      recoverCalls += 1;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          token: "direct-tok-2",
+          scope: "full",
+          quality: 1080,
+          qualities: [720, 1080],
+          recoverable: false,
+          compatible: false,
+          cached: false,
+          direct_url: backupDirectUrl,
+        }),
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+  };
+  const context = vm.createContext({
+    document,
+    window,
+    navigator: { platform: "MacIntel" },
+    performance: { now: () => clock },
+    Event,
+    AbortController,
+    AbortSignal,
+    URLSearchParams,
+    MediaError: { MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 },
+    HTMLVideoElement: function () {},
+    discoveryState: () => ({}),
+    shouldPreferAvc: () => false,
+    shouldUseHighSpeedMse: () => false,
+    attachHighSpeedMse: () => { throw new Error("unexpected mse"); },
+    attachDanmaku: () => ({ update() {}, destroy() {} }),
+    danmakuOptions: [],
+    frameOptions: [["fit", "适应"]],
+    speedSteps: [100, 150, 200],
+    fetch,
+    setTimeout: (callback, delay) => { timers.set(++timerId, { callback, at: clock + delay }); return timerId; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: () => 0,
+    clearInterval() {},
+  });
+  vm.runInContext(source, context);
+  vm.runInContext(`
+    state.detail = {
+      series: { id: "s1", title: "直连测试" },
+      episodes: [{ id: "ep1", number: 1, available: true, full: true }],
+    };
+  `, context);
+
+  // 1. Initial open uses direct_url directly.
+  await vm.runInContext("openPlayer(state.detail.episodes[0], 0);", context);
+  const video = vm.runInContext("state.playing.video", context);
+  assert.equal(video.src, directUrl);
+  assert.equal(vm.runInContext("state.playing.direct", context), true);
+  assert.match(vm.runInContext("state.player.episodeLabel.textContent", context), /直连/);
+
+  // 2. Direct CDN error falls back in-place to server proxy without calling /recover.
+  video.currentTime = 12.5;
+  video.dispatchEvent(new Event("error"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(recoverCalls, 0);
+  assert.equal(video.src, "media/direct-tok-1");
+  assert.equal(vm.runInContext("state.playing.direct", context), false);
+  assert.equal(vm.runInContext("state.playing.directFailed", context), true);
+  assert.match(vm.runInContext("state.player.episodeLabel.textContent", context), /代理/);
+
+  // 3. Subsequent proxy error triggers /recover; candidate tries backupDirectUrl and adopts it on canplay.
+  video.dispatchEvent(new Event("error"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(recoverCalls, 1);
+  const stage = vm.runInContext("state.player.stage", context);
+  const candidate = stage.children.find(child => child.tagName === "VIDEO" && child !== video);
+  assert.ok(candidate);
+  assert.equal(candidate.src, backupDirectUrl);
+  candidate.dispatchEvent(new Event("canplay"));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext("state.playing.token", context), "direct-tok-2");
+  assert.equal(vm.runInContext("state.playing.video.src", context), backupDirectUrl);
+  assert.equal(vm.runInContext("state.playing.direct", context), true);
+});

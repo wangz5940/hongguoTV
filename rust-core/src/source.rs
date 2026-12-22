@@ -490,6 +490,10 @@ impl RemoteMp4 {
         anyhow::bail!("视频重定向次数过多")
     }
 
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
     pub fn size(&self) -> u64 {
         self.total
     }
