@@ -1177,9 +1177,9 @@ function stopPlayback(options = {}) {
     clearTimeout(session.recoveryTimer);
     clearTimeout(session.frameTimer);
     savePosition(session, session.video.ended, true);
-    const keepPip = Boolean(options.preservePipVideo) && isVideoInPip(session.video);
+    const keepVideo = Boolean(options.preserveVideo || options.preservePipVideo) && isVideoInSystemMode(session.video);
     if (!session.video.paused) session.video.pause();
-    if (!keepPip) {
+    if (!keepVideo) {
       session.video.removeAttribute("src");
       session.video.load();
     }
@@ -1391,6 +1391,7 @@ function leavePlayer() {
     clearTimeout(state.player.sleepTimer);
     clearInterval(state.player.clockTimer);
     if (playerFullscreen()) toggleFullscreen(state.player);
+    else if (isVideoNativeFullscreen(activeVideo)) exitVideoNativeFullscreen(activeVideo);
     if (nativeMiniSupported() && watch.hasAttribute("data-mini")) {
       watch.toggleAttribute("data-mini", false);
       window.ipc.postMessage(JSON.stringify({ type: "mini", value: false }));
@@ -1546,15 +1547,73 @@ function fullscreenElement() {
   return document.fullscreenElement || document.webkitFullscreenElement || null;
 }
 
-function fullscreenSupported() {
+function domFullscreenSupported() {
   return Boolean(
     (document.fullscreenEnabled && watch.requestFullscreen) ||
     (document.webkitFullscreenEnabled && watch.webkitRequestFullscreen),
   );
 }
 
+function videoNativeFullscreenSupported(video) {
+  if (video) {
+    if (typeof video.webkitEnterFullscreen === "function" && video.webkitSupportsFullscreen !== false) {
+      return true;
+    }
+    if (typeof video.webkitSupportsPresentationMode === "function" &&
+        video.webkitSupportsPresentationMode("fullscreen") &&
+        typeof video.webkitSetPresentationMode === "function") {
+      return true;
+    }
+    return false;
+  }
+  return Boolean(
+    typeof HTMLVideoElement !== "undefined" && (
+      typeof HTMLVideoElement.prototype?.webkitEnterFullscreen === "function" ||
+      typeof HTMLVideoElement.prototype?.webkitSetPresentationMode === "function"
+    ),
+  );
+}
+
+function isVideoNativeFullscreen(video) {
+  if (!video) return false;
+  return Boolean(video.webkitDisplayingFullscreen) || video.webkitPresentationMode === "fullscreen";
+}
+
+function enterVideoNativeFullscreen(video) {
+  if (!video) return false;
+  if (typeof video.webkitEnterFullscreen === "function" && video.webkitSupportsFullscreen !== false) {
+    video.webkitEnterFullscreen();
+    return true;
+  }
+  if (typeof video.webkitSupportsPresentationMode === "function" &&
+      video.webkitSupportsPresentationMode("fullscreen") &&
+      typeof video.webkitSetPresentationMode === "function") {
+    video.webkitSetPresentationMode("fullscreen");
+    return true;
+  }
+  return false;
+}
+
+function exitVideoNativeFullscreen(video = state.playing?.video) {
+  try {
+    if (video?.webkitDisplayingFullscreen && typeof video.webkitExitFullscreen === "function") {
+      video.webkitExitFullscreen();
+    } else if (video?.webkitPresentationMode === "fullscreen" && typeof video.webkitSetPresentationMode === "function") {
+      video.webkitSetPresentationMode("inline");
+    }
+  } catch {
+    // Ignore best-effort exit failures.
+  }
+}
+
+function fullscreenSupported() {
+  return true;
+}
+
 function playerFullscreen() {
-  return watch.hasAttribute("data-fullscreen") || fullscreenElement() === watch;
+  return watch.hasAttribute("data-fullscreen") ||
+    fullscreenElement() === watch ||
+    isVideoNativeFullscreen(state.playing?.video);
 }
 
 function nativeMiniSupported() {
@@ -1585,6 +1644,10 @@ function isVideoInPip(video) {
   if (!video) return false;
   if (document.pictureInPictureElement === video) return true;
   return video.webkitPresentationMode === "picture-in-picture";
+}
+
+function isVideoInSystemMode(video) {
+  return isVideoInPip(video) || isVideoNativeFullscreen(video);
 }
 
 function playerMini() {
@@ -1712,7 +1775,7 @@ function clearMediaSession() {
 
 async function toggleFullscreen(view) {
   const full = playerFullscreen();
-  // 桌面端交给原生窗口进入全屏，浏览器预览回退到页面全屏。
+  // 桌面端交给原生窗口进入全屏，浏览器依次尝试容器全屏、iOS 原生视频全屏与网页全屏。
   if (window.ipc?.postMessage) {
     if (!full && watch.hasAttribute("data-mini")) {
       watch.toggleAttribute("data-mini", false);
@@ -1724,18 +1787,46 @@ async function toggleFullscreen(view) {
     showControls();
     return;
   }
-  try {
-    if (full) {
-      if (document.exitFullscreen) await document.exitFullscreen();
-      else if (document.webkitExitFullscreen) await document.webkitExitFullscreen();
-    } else {
-      if (isVideoInPip(state.playing?.video)) await exitBrowserPip(state.playing.video);
+  const video = state.playing?.video;
+  if (full) {
+    try {
+      if (fullscreenElement() === watch) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (document.webkitExitFullscreen) await document.webkitExitFullscreen();
+      } else if (isVideoNativeFullscreen(video)) {
+        exitVideoNativeFullscreen(video);
+      }
+    } catch {
+      // Fall through and clear local fullscreen state.
+    }
+    watch.toggleAttribute("data-fullscreen", false);
+    syncFullscreen(view);
+    showControls();
+    return;
+  }
+  if (isVideoInPip(video)) await exitBrowserPip(video);
+  if (domFullscreenSupported()) {
+    try {
       if (watch.requestFullscreen) await watch.requestFullscreen();
       else if (watch.webkitRequestFullscreen) await watch.webkitRequestFullscreen();
+      return;
+    } catch {
+      // Fall through to native video fullscreen or page theater fullscreen.
     }
-  } catch {
-    if (view?.fullscreen) view.fullscreen.hidden = true;
   }
+  if (videoNativeFullscreenSupported(video)) {
+    try {
+      if (enterVideoNativeFullscreen(video)) {
+        syncFullscreen(view);
+        return;
+      }
+    } catch {
+      // Fall through to page theater fullscreen.
+    }
+  }
+  watch.toggleAttribute("data-fullscreen", true);
+  syncFullscreen(view);
+  showControls();
 }
 
 function showControls(event) {
@@ -2530,8 +2621,8 @@ async function openPlayer(episode, position = 0, prepared, feed) {
   const focusStage = !state.player || state.player.panel.contains(document.activeElement) || document.activeElement === state.player.play;
   const view = state.player || createPlayer(detail, feed);
   state.player = view;
-  const pipVideo = isVideoInPip(state.playing?.video) ? state.playing.video : null;
-  const stopped = stopPlayback({ preservePipVideo: Boolean(pipVideo) });
+  const preservedVideo = isVideoInSystemMode(state.playing?.video) ? state.playing.video : null;
+  const stopped = stopPlayback({ preserveVideo: Boolean(preservedVideo) });
   shell.hidden = true;
   watch.hidden = false;
   view.detail = detail;
@@ -2557,19 +2648,22 @@ async function openPlayer(episode, position = 0, prepared, feed) {
   syncControls(view);
   if (focusStage || document.activeElement?.disabled) view.stage.focus({ preventScroll: true });
   if (!episode?.available) {
-    if (pipVideo) exitBrowserPip(pipVideo);
+    if (preservedVideo) {
+      if (isVideoInPip(preservedVideo)) exitBrowserPip(preservedVideo);
+      if (isVideoNativeFullscreen(preservedVideo)) exitVideoNativeFullscreen(preservedVideo);
+    }
     showControls();
     view.stage.replaceChildren(status(episode ? "本集暂无可播放的来源" : "这部剧暂无可播放的分集", null, "watch-status"));
     return;
   }
   const controller = new AbortController();
   state.prepare = controller;
-  const loading = prepared?.candidate && !pipVideo ? null : node("p", "watch-message", "正在准备播放…");
+  const loading = prepared?.candidate && !preservedVideo ? null : node("p", "watch-message", "正在准备播放…");
   if (loading) {
     loading.setAttribute("role", "status");
-    if (pipVideo && pipVideo.parentElement === view.stage) {
+    if (preservedVideo && preservedVideo.parentElement === view.stage) {
       for (const child of [...view.stage.children]) {
-        if (child !== pipVideo) child.remove();
+        if (child !== preservedVideo) child.remove();
       }
       view.stage.append(loading);
     } else {
@@ -2591,9 +2685,9 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       release(playback.token);
       return;
     }
-    const reusingPipVideo = Boolean(pipVideo && isVideoInPip(pipVideo));
-    if (reusingPipVideo && prepared?.candidate) discardPreparedCandidate(prepared);
-    const video = reusingPipVideo ? pipVideo : (prepared?.candidate || node("video"));
+    const reusingVideo = Boolean(preservedVideo && isVideoInSystemMode(preservedVideo));
+    if (reusingVideo && prepared?.candidate) discardPreparedCandidate(prepared);
+    const video = reusingVideo ? preservedVideo : (prepared?.candidate || node("video"));
     video.hidden = false;
     video.playsInline = true;
     video.preload = "auto";
@@ -2603,9 +2697,9 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     video.playbackRate = view.rate;
     video.setAttribute("aria-label", `${label}视频`);
     const autoplay = prepared?.autoplay ?? (view.feed ? state.preferences.feed_autoplay : true);
-    const useMse = Boolean((!reusingPipVideo && prepared?.mse) || (shouldUseHighSpeedMse(view.rate) && !prepared?.mseFailed));
+    const useMse = Boolean((!reusingVideo && prepared?.mse) || (shouldUseHighSpeedMse(view.rate) && !prepared?.mseFailed));
     const useDirect = !useMse && !prepared?.directFailed && (
-      (!reusingPipVideo && prepared?.candidate) ? Boolean(prepared.direct) : Boolean(directMediaUrl(playback))
+      (!reusingVideo && prepared?.candidate) ? Boolean(prepared.direct) : Boolean(directMediaUrl(playback))
     );
     const session = { video, playback, token: playback.token, view, label,
       recovered: Boolean(prepared?.recovered),
@@ -2613,7 +2707,7 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       sequence: 0, savedAt: 0, queue: Promise.resolve(),
       events: new AbortController(),
       wantsPlayback: !view.sleepStopped && autoplay, watched: false, playedMs: 0,
-      mse: reusingPipVideo ? null : (prepared?.mse || null), mseFailed: Boolean(prepared?.mseFailed),
+      mse: reusingVideo ? null : (prepared?.mse || null), mseFailed: Boolean(prepared?.mseFailed),
       retriedOpen: Boolean(prepared?.retriedOpen), nextPreload: null };
     const signal = session.events.signal;
     if (session.mse) {
@@ -2622,13 +2716,22 @@ async function openPlayer(episode, position = 0, prepared, feed) {
     }
     state.playing = session;
     syncPip(view);
+    syncFullscreen(view);
     syncMediaSession(view, episode);
     watchStalls(session, episode);
-    watchVideoFrames(session, episode, reusingPipVideo);
+    watchVideoFrames(session, episode, reusingVideo);
     video.addEventListener("click", toggleVideo, { signal });
     for (const event of ["enterpictureinpicture", "leavepictureinpicture", "webkitpresentationmodechanged"]) {
       video.addEventListener(event, () => {
-        if (state.playing === session) syncPip(view);
+        if (state.playing === session) {
+          syncPip(view);
+          syncFullscreen(view);
+        }
+      }, { signal });
+    }
+    for (const event of ["webkitbeginfullscreen", "webkitendfullscreen"]) {
+      video.addEventListener(event, () => {
+        if (state.playing === session) syncFullscreen(view);
       }, { signal });
     }
     const loaded = () => {
@@ -2638,10 +2741,10 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       }
       syncControls(view, video);
     };
-    if (!reusingPipVideo && video.readyState >= 1) loaded();
+    if (!reusingVideo && video.readyState >= 1) loaded();
     else video.addEventListener("loadedmetadata", loaded, { once: true, signal });
     if (loading) {
-      if (!reusingPipVideo && video.readyState >= 2) loading.remove();
+      if (!reusingVideo && video.readyState >= 2) loading.remove();
       else video.addEventListener("loadeddata", () => loading.remove(), { once: true, signal });
     }
     for (const event of ["play", "pause", "seeked", "timeupdate", "durationchange"]) {
@@ -2742,13 +2845,16 @@ async function openPlayer(episode, position = 0, prepared, feed) {
       activateHighSpeedMse(session, position / 1000, session.wantsPlayback);
       syncControls(view, video);
     } else {
-      if (reusingPipVideo || !prepared?.candidate) video.src = playbackMediaUrl(playback, !session.direct);
+      if (reusingVideo || !prepared?.candidate) video.src = playbackMediaUrl(playback, !session.direct);
       syncControls(view, video);
       if (session.wantsPlayback) video.play().catch(() => { session.wantsPlayback = false; showControls(); });
     }
   } catch (error) {
     if (controller.signal.aborted) return;
-    if (pipVideo) exitBrowserPip(pipVideo);
+    if (preservedVideo) {
+      if (isVideoInPip(preservedVideo)) exitBrowserPip(preservedVideo);
+      if (isVideoNativeFullscreen(preservedVideo)) exitVideoNativeFullscreen(preservedVideo);
+    }
     showControls();
     view.stage.replaceChildren(status(error.message, error.status === 404 ? null : () => openPlayer(episode, position), "watch-status"));
   }

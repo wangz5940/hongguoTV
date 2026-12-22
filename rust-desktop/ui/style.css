@@ -304,9 +304,12 @@ h2 { font-size: 20px; line-height: 1.35; font-weight: 700; }
 .watch-status { z-index: 1; display: grid; justify-items: center; gap: 13px; max-width: min(440px, 90%); color: var(--text); padding: 18px 22px; border-radius: var(--radius); background: var(--surface); text-align: center; }
 .watch-footer { position: relative; z-index: 2; padding: 5px var(--watch-padding) 12px; background: #18151f; }
 .watch[data-fullscreen], .watch[data-mini] { position: relative; grid-template-rows: minmax(0, 1fr); }
+.watch[data-fullscreen] { position: fixed; inset: 0; z-index: 40; width: 100%; height: 100vh; height: 100dvh; }
 .watch[data-fullscreen] .watch-theater, .watch[data-mini] .watch-theater { grid-template-rows: minmax(0, 1fr); }
 .watch[data-fullscreen] .watch-header, .watch[data-mini] .watch-header { position: absolute; inset: 0 0 auto; background: #18151fed; }
 .watch[data-fullscreen] .watch-footer, .watch[data-mini] .watch-footer { position: absolute; inset: auto 0 0; background: #18151fed; }
+.watch[data-fullscreen] .watch-header { padding-top: max(10px, env(safe-area-inset-top)); }
+.watch[data-fullscreen] .watch-footer { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 .watch[data-fullscreen] .watch-drawer, .watch[data-mini] .watch-drawer { padding-top: 70px; }
 .watch[data-mini] { --watch-padding: 8px; }
 .watch[data-mini] .watch-header { gap: 6px; padding: 6px 8px; }

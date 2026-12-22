@@ -853,3 +853,225 @@ test("uses direct_url when provided and falls back in-place to proxy before reco
   assert.equal(vm.runInContext("state.playing.video.src", context), backupDirectUrl);
   assert.equal(vm.runInContext("state.playing.direct", context), true);
 });
+
+
+test("iOS Safari mobile browsers render fullscreen button, use webkitEnterFullscreen, and preserve video across episodes", async () => {
+  const timers = new Map();
+  let clock = 0;
+  let timerId = 0;
+  function element(tag = "div") {
+    const attributes = new Map();
+    const children = [];
+    const el = Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      className: "",
+      dataset: {},
+      style: {},
+      children,
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      title: "",
+      value: "",
+      parentElement: null,
+      setAttribute: (key, value) => attributes.set(key, String(value)),
+      getAttribute: key => attributes.get(key) ?? null,
+      hasAttribute: key => attributes.has(key),
+      removeAttribute(key) {
+        attributes.delete(key);
+        if (key === "src") this.src = "";
+      },
+      toggleAttribute(key, enabled) { if (enabled) attributes.set(key, ""); else attributes.delete(key); },
+      focus() {},
+      scrollIntoView() {},
+      append(...nodes) {
+        for (const node of nodes) {
+          if (node && typeof node === "object") {
+            node.parentElement = el;
+            children.push(node);
+          }
+        }
+      },
+      prepend(...nodes) {
+        for (const node of nodes.reverse()) {
+          if (node && typeof node === "object") {
+            node.parentElement = el;
+            children.unshift(node);
+          }
+        }
+      },
+      replaceChildren(...nodes) {
+        for (const child of children) child.parentElement = null;
+        children.length = 0;
+        this.append(...nodes);
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const list = this.parentElement.children;
+        const i = list.indexOf(this);
+        if (i >= 0) list.splice(i, 1);
+        this.parentElement = null;
+      },
+      contains: () => false,
+      matches: () => false,
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    if (tag === "video") {
+      Object.assign(el, {
+        src: "",
+        paused: true,
+        ended: false,
+        seeking: false,
+        currentTime: 0,
+        duration: 90,
+        readyState: 4,
+        videoWidth: 720,
+        videoHeight: 1280,
+        error: null,
+        webkitSupportsFullscreen: true,
+        webkitDisplayingFullscreen: false,
+        load() {},
+        pause() {
+          this.paused = true;
+          this.dispatchEvent(new Event("pause"));
+        },
+        play() {
+          this.paused = false;
+          this.dispatchEvent(new Event("play"));
+          return Promise.resolve();
+        },
+        webkitEnterFullscreen() {
+          this.webkitDisplayingFullscreen = true;
+          this.dispatchEvent(new Event("webkitbeginfullscreen"));
+        },
+        webkitExitFullscreen() {
+          this.webkitDisplayingFullscreen = false;
+          this.dispatchEvent(new Event("webkitendfullscreen"));
+        },
+      });
+    }
+    return el;
+  }
+  const watch = Object.assign(element("section"), {
+    hovered: false,
+    focused: false,
+    querySelector() { return null; },
+  });
+  const shell = element("main");
+  const document = Object.assign(new EventTarget(), {
+    fullscreenElement: null,
+    fullscreenEnabled: false,
+    pictureInPictureEnabled: false,
+    pictureInPictureElement: null,
+    activeElement: null,
+    querySelector: selector => selector === "#watch" ? watch : shell,
+    querySelectorAll: () => [],
+    createElement: tag => element(tag),
+    createElementNS: (_ns, tag) => element(tag),
+    createTextNode: text => ({ textContent: text }),
+  });
+  const window = new EventTarget();
+  let playCalls = 0;
+  const fetch = (url, options = {}) => {
+    if (url === "api/preferences") return new Promise(() => {});
+    if (String(url).startsWith("api/prefetch/")) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ episodes: [] }) });
+    }
+    if (url === "api/play" && options.method === "POST") {
+      playCalls += 1;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          token: `ios-tok-${playCalls}`,
+          scope: "full",
+          quality: 720,
+          qualities: [720],
+          recoverable: false,
+          compatible: false,
+          cached: false,
+        }),
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+  };
+  const context = vm.createContext({
+    document,
+    window,
+    navigator: { platform: "iPhone" },
+    performance: { now: () => clock },
+    Event,
+    AbortController,
+    AbortSignal,
+    URLSearchParams,
+    MediaError: { MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 },
+    HTMLVideoElement: function () {},
+    discoveryState: () => ({}),
+    shouldPreferAvc: () => false,
+    shouldUseHighSpeedMse: () => false,
+    attachHighSpeedMse: () => { throw new Error("unexpected mse"); },
+    attachDanmaku: () => ({ update() {}, destroy() {} }),
+    danmakuOptions: [],
+    frameOptions: [["fit", "适应"]],
+    speedSteps: [100, 150, 200],
+    fetch,
+    setTimeout: (callback, delay) => { timers.set(++timerId, { callback, at: clock + delay }); return timerId; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: () => 0,
+    clearInterval() {},
+  });
+  vm.runInContext(source, context);
+  const episodes = [
+    { id: "ep1", number: 1, available: true, full: true },
+    { id: "ep2", number: 2, available: true, full: true },
+  ];
+  vm.runInContext(`
+    state.preferences.auto_next = true;
+    state.preferences.season_autoplay = false;
+    state.detail = { series: { id: "s1", title: "iOS 全屏测试" }, episodes: ${JSON.stringify(episodes)} };
+  `, context);
+
+  await vm.runInContext("openPlayer(state.detail.episodes[0], 0);", context);
+  const firstVideo = vm.runInContext("state.playing.video", context);
+  assert.ok(vm.runInContext("state.player.fullscreen", context));
+
+  await vm.runInContext("toggleFullscreen(state.player);", context);
+  assert.equal(firstVideo.webkitDisplayingFullscreen, true);
+  assert.equal(vm.runInContext("state.player.fullscreen.title", context), "退出全屏");
+  assert.equal(vm.runInContext("state.player.fullscreen.getAttribute('aria-pressed')", context), "true");
+
+  // Episode 1 ends -> auto-advance reuses firstVideo so iOS native fullscreen stays active.
+  firstVideo.ended = true;
+  firstVideo.paused = true;
+  firstVideo.dispatchEvent(new Event("pause"));
+  firstVideo.dispatchEvent(new Event("ended"));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const secondVideo = vm.runInContext("state.playing.video", context);
+  assert.equal(vm.runInContext("state.player.index", context), 1);
+  assert.equal(secondVideo, firstVideo);
+  assert.equal(secondVideo.webkitDisplayingFullscreen, true);
+  assert.equal(secondVideo.src, "media/ios-tok-2");
+
+  // Leaving player exits native iOS video fullscreen.
+  await vm.runInContext("leavePlayer();", context);
+  assert.equal(firstVideo.webkitDisplayingFullscreen, false);
+});
+
+test("browsers without DOM or native video fullscreen fall back to page theater fullscreen without hiding the button", async () => {
+  const p = player(false);
+  p.document.fullscreenEnabled = false;
+  p.watch.requestFullscreen = undefined;
+  await p.run("toggleFullscreen(state.player)");
+  assert.equal(p.watch.hasAttribute("data-fullscreen"), true);
+  assert.equal(p.view.fullscreen.hidden, undefined);
+  assert.equal(p.view.fullscreen.title, "退出全屏");
+  assert.equal(p.view.fullscreen.getAttribute("aria-pressed"), "true");
+  p.advance(1500);
+  assert.equal(p.watch.dataset.idle, "true");
+  await p.run("toggleFullscreen(state.player)");
+  assert.equal(p.watch.hasAttribute("data-fullscreen"), false);
+  assert.equal(p.view.fullscreen.title, "全屏");
+});
